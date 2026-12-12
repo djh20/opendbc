@@ -111,8 +111,7 @@ class CarState(CarStateBase, CarStateExt):
       ret.steerFaultTemporary = lkas_status == 9
       if self.CP.openpilotLongitudinalControl:
         # The emulated ADAS is the only one asking for LKAS, so the EPS state is the only
-        # signal that it stopped: 11 = cancelled, 14 = inhibited until the car restarts.
-        ret.steerFaultTemporary = ret.steerFaultTemporary or lkas_status == 11
+        # signal that it gave up: 14 = inhibited until the car restarts.
         ret.steerFaultPermanent = lkas_status == 14
       ret.steeringAngleDeg = cp.vl["STEER_TORQUE_SENSOR"]["STEER_ANGLE"]
 

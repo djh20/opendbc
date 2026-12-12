@@ -48,6 +48,16 @@ BO_ 655 ADAS_STATUS: 5 XXX
 VAL_ 655 ACC_ENGAGED 0 "ACC not engaged" 1 "ACC engaged" ;
 VAL_ 655 AVAILABLE 0 "Cruise unavailable" 1 "Cruise available" ;
 
+BO_ 542 ADAS_HEARTBEAT: 8 XXX
+ SG_ SET_ME_0X00_0 : 7|8@0+ (1,0) [0|0] "" XXX
+ SG_ SET_ME_0X00_1 : 15|8@0+ (1,0) [0|0] "" XXX
+ SG_ SET_ME_0X00_2 : 23|8@0+ (1,0) [0|0] "" XXX
+ SG_ SET_ME_0X00_3 : 31|8@0+ (1,0) [0|0] "" XXX
+ SG_ SET_ME_0X00_4 : 39|8@0+ (1,0) [0|0] "" XXX
+ SG_ SET_ME_0X00_5 : 47|8@0+ (1,0) [0|0] "" XXX
+ SG_ COUNTER : 48|2@1+ (1,0) [0|3] "" XXX
+ SG_ CHECKSUM : 63|8@0+ (1,0) [0|255] "" XXX
+
 BO_ 640 CANCEL_MSG: 8 XXX
   SG_ CANCEL_SEATBELT : 1|1@0+ (1,0) [0|1] "" XXX
   SG_ NEW_SIGNAL_1 : 7|6@0+ (1,0) [0|63] "" XXX
@@ -110,6 +120,45 @@ VAL_ 688 ENGAGED 0 "INACTIVE" 1 "ACTIVE" ;
 
 CM_ BO_ 384 "Propulsion feedback (id 0x180), sent by the car and forwarded by the ADAS onto the chassis bus. Signed 12-bit D follows the 0x2B0 request about 160 ms later: D ~= -0.796 * T + 2067.";
 CM_ SG_ 384 D "Signed 12-bit feedback value; follows PROPULSION_REQUEST T by about 160 ms.";
+CM_ BO_ 542 "ADAS keep-alive on Chassis CAN 2 (id 0x21E), sent by the ADAS at 12.5 Hz. d6 is a 2-bit counter and d7 = (sum(d0..d6) + 0x20) & 0xFF. d0:d1 are a status pair: (0x00,0x00) on a stock unit, (0xA0,0x00) once awake, (0xA2,0x80) with conventional cruise engaged on a blocked camera - the only values observed. openpilot emulates it when the ADAS is silenced.";
+CM_ BO_ 264 "ADAS status on V-CAN (id 0x108), 100 Hz. Only a 16-step counter (d1) and its checksum (d2) move; d0 is always 0. openpilot emulates it when the ADAS is silenced.";
+CM_ BO_ 634 "ADAS vehicle speed on V-CAN (id 0x27A), 50 Hz. SPEED = d0:d1, about 34.79 counts per m/s. d2 = 0x4D, d4 = 0, d5 = 4-bit counter, d6 = (sum(d0..d5) + 0x7C) & 0xFF. d3 is 0x20 while the brake pedal is down, 0x00 otherwise.";
+CM_ BO_ 976 "ADAS status on V-CAN (id 0x3D0), 50 Hz. Undecoded: openpilot replays recorded payloads. d5 = (counter << 4) | checksum nibble.";
+CM_ BO_ 1261 "ADAS status on V-CAN (id 0x4ED), 10 Hz. Static for a whole drive but for the counter/checksum nibble pair in d4 (checksum nibble = counter nibble).";
+CM_ BO_ 1342 "Camera status on V-CAN (id 0x53E), 10 Hz. 0x90 = camera ok, 0xD0 = camera faulted/unavailable (seen with the lens covered).";
+
+BO_ 264 ADAS_STATUS_108: 3 XXX
+ SG_ SET_ME_0X00 : 7|8@0+ (1,0) [0|0] "" XXX
+ SG_ COUNTER : 15|8@0+ (1,0) [0|15] "" XXX
+ SG_ CHECKSUM : 23|8@0+ (1,0) [0|255] "" XXX
+
+BO_ 634 ADAS_SPEED: 7 XXX
+ SG_ SPEED : 7|16@0+ (1,0) [0|65535] "" XXX
+ SG_ SET_ME_0X4D : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ STATUS : 31|8@0+ (1,0) [0|255] "" XXX
+ SG_ SET_ME_0X00 : 39|8@0+ (1,0) [0|0] "" XXX
+ SG_ COUNTER : 47|8@0+ (1,0) [0|15] "" XXX
+ SG_ CHECKSUM : 55|8@0+ (1,0) [0|255] "" XXX
+
+BO_ 976 ADAS_STATUS_3D0: 6 XXX
+ SG_ B0 : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ B1 : 15|8@0+ (1,0) [0|255] "" XXX
+ SG_ B2 : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ B3 : 31|8@0+ (1,0) [0|255] "" XXX
+ SG_ B4 : 39|8@0+ (1,0) [0|255] "" XXX
+ SG_ COUNTER_CHECKSUM : 47|8@0+ (1,0) [0|255] "" XXX
+
+BO_ 1261 ADAS_STATUS_4ED: 5 XXX
+ SG_ B0 : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ B1 : 15|8@0+ (1,0) [0|255] "" XXX
+ SG_ SET_ME_0X01 : 23|8@0+ (1,0) [0|1] "" XXX
+ SG_ SET_ME_0X64 : 31|8@0+ (1,0) [0|100] "" XXX
+ SG_ COUNTER_CHECKSUM : 39|8@0+ (1,0) [0|255] "" XXX
+
+BO_ 1342 CAMERA_STATUS: 1 XXX
+ SG_ STATUS : 7|8@0+ (1,0) [0|255] "" XXX
+
+
 CM_ SG_ 384 B3_LOW "d3 low nibble, forwarded unmodified.";
 CM_ SG_ 384 B4 "d4, forwarded unmodified.";
 CM_ SG_ 384 B5 "d5, forwarded unmodified.";

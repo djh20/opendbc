@@ -80,8 +80,44 @@ CRUISE_THROTTLE_DIV = 2            # every other 100 Hz frame -> 50 Hz
 PROPULSION_FEEDBACK_DIV = 1        # every frame -> 100 Hz
 CRUISE_STATE_DIV = 10              # -> 10 Hz
 ADAS_STATUS_DIV = 2                # -> 50 Hz, ACC status the CCM needs to act
+ADAS_HEARTBEAT_DIV = 8             # -> 12.5 Hz, the rate the ADAS sent it at
+ADAS_CAMERA_DIV = 8                # -> 12.5 Hz, the front-camera status frames
 HUD_DIV = 2                        # -> 50 Hz
 HUD_INFO_DIV = 50                  # -> 2 Hz
+
+# The rest of what the ADAS puts on the two buses. Rates are the stock ones.
+V_CAN_100HZ_DIV = 1                # 0x108
+V_CAN_50HZ_DIV = 2                 # 0x27A, 0x3D0
+V_CAN_10HZ_DIV = 10                # 0x4CB, 0x4ED, 0x53E
+
+# 0x21E carries a status byte pair as well: (0x00, 0x00) on a healthy unit, (0xA0, 0x00)
+# once it is awake, (0xA2, 0x80) with conventional cruise engaged on a blocked camera.
+# d7 is (sum(d0..d6) + 0x20) & 0xFF. We keep the healthy engaged pattern.
+ADAS_HEARTBEAT_STATUS = (0x00, 0x00)
+
+# The five front-camera status frames on Chassis CAN 2. Their low-nibble checksum is
+# computed over ECU-internal values we cannot reproduce, but with the camera not feeding
+# ACC they stop changing, so the stock payloads are replayed verbatim. Recorded from a
+# ZE1 with ProPILOT engaged (camera healthy, no lead vehicle); the four payloads of each
+# are counter phases 0..3.
+ADAS_CAMERA_FRAMES = (
+  (0x2CA, ("f11014f81afcdd08", "f11014f81afcdd19", "f11014f81afcdd2a", "f11014f81afcdd3b")),
+  (0x2CB, ("0b10000000000006", "0b10000000000017", "0b10000000000028", "0b10000000000039")),
+  (0x2CC, ("000000102806", "000000102817", "000000102828", "000000102839")),
+  (0x2EC, ("c8c800000005", "c8c800000016", "c8c800000027", "c8c800000038")),
+  (0x2EE, ("0002000001001c0f", "0002000001001d10", "0002000001001e11", "0002000001001f12")),
+)
+
+# 0x108: only a 16-step counter and its checksum, the latter from a 16-entry table.
+ADAS_108_CHECKSUMS = (0x00, 0x85, 0x8F, 0x0A, 0x9B, 0x1E, 0x14, 0x91,
+                      0xB3, 0x36, 0x3C, 0xB9, 0x28, 0xAD, 0xA7, 0x22)
+# 0x27A: d0:d1 is vehicle speed, d6 = (sum(d0..d5) + 0x7C) & 0xFF.
+ADAS_27A_SPEED_SCALE = 34.787      # counts per m/s
+ADAS_27A_CHECKSUM_OFFSET = 0x7C
+# 0x3D0: also replayed, four counter phases of the stock frame.
+ADAS_3D0_FRAMES = ("66c8c066ff08", "66c8c066ff19", "66c8c066ff2a", "66c8c066ff3b")
+ADAS_4CB_PAYLOAD = "2820002030002640"   # LKAS_SETTINGS, static for a whole drive
+ADAS_53E_STATUS = 0x90                  # 0xD0 = camera faulted/unavailable
 
 
 def set_adas_disabled(state: bool | None) -> None:
@@ -96,6 +132,59 @@ def accel_to_t(accel: float) -> int:
 def accel_to_brake_pressure(accel: float) -> int:
   pressure = max(0.0, PROPILOT_ACCEL_MIN - accel) * BRAKE_PRESSURE_GAIN
   return int(round(min(pressure, BRAKE_PRESSURE_MAX)))
+
+
+def create_adas_heartbeat(counter: int) -> CanData:
+  """0x21E: the ADAS' keep-alive on Chassis CAN 2. d6 = 2-bit counter, d7 is the byte
+  sum of d0..d6 plus 0x20, measured on stock."""
+  dat = bytearray(8)
+  dat[0], dat[1] = ADAS_HEARTBEAT_STATUS
+  dat[6] = counter & 0x3
+  dat[7] = (sum(dat[:7]) + 0x20) & 0xFF
+  return CanData(0x21E, bytes(dat), CHASSIS_BUS)
+
+
+def create_adas_camera_msgs(counter: int) -> list[CanData]:
+  step = counter % 4
+  return [CanData(addr, bytes.fromhex(frames[step]), CHASSIS_BUS) for addr, frames in ADAS_CAMERA_FRAMES]
+
+
+def create_adas_108(counter: int) -> CanData:
+  return CanData(0x108, bytes([0x00, counter & 0xF, ADAS_108_CHECKSUMS[counter & 0xF]]), V_CAN_BUS)
+
+
+def create_adas_27a(counter: int, v_ego: float, brake: bool) -> CanData:
+  speed = max(0, min(int(round(v_ego * ADAS_27A_SPEED_SCALE)), 0xFFFF))
+  dat = bytearray(7)
+  dat[0] = (speed >> 8) & 0xFF
+  dat[1] = speed & 0xFF
+  dat[2] = 0x4D
+  dat[3] = 0x20 if brake else 0x00
+  dat[5] = counter & 0xF
+  dat[6] = (sum(dat[:6]) + ADAS_27A_CHECKSUM_OFFSET) & 0xFF
+  return CanData(0x27A, bytes(dat), V_CAN_BUS)
+
+
+def create_adas_3d0(counter: int) -> CanData:
+  return CanData(0x3D0, bytes.fromhex(ADAS_3D0_FRAMES[counter % 4]), V_CAN_BUS)
+
+
+def create_adas_4cb() -> CanData:
+  return CanData(0x4CB, bytes.fromhex(ADAS_4CB_PAYLOAD), V_CAN_BUS)
+
+
+def create_adas_4ed(counter: int) -> CanData:
+  dat = bytearray(5)
+  dat[0] = 0x0A
+  dat[1] = 0x0A
+  dat[2] = 0x01
+  dat[3] = 0x64
+  dat[4] = ((counter & 0x3) << 4) | (counter & 0x3)
+  return CanData(0x4ED, bytes(dat), V_CAN_BUS)
+
+
+def create_adas_53e() -> CanData:
+  return CanData(0x53E, bytes([ADAS_53E_STATUS]), V_CAN_BUS)
 
 
 def create_tester_present() -> CanData:

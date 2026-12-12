@@ -98,6 +98,25 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       can_sends.append(leaf_long.create_adas_status(self.packer, CS.out.cruiseState.enabled,
                                                     CS.out.cruiseState.available, status_counters))
 
+    if self.frame % leaf_long.ADAS_HEARTBEAT_DIV == 0:
+      can_sends.append(leaf_long.create_adas_heartbeat(self.frame // leaf_long.ADAS_HEARTBEAT_DIV))
+
+    if self.frame % leaf_long.ADAS_CAMERA_DIV == 0:
+      can_sends.extend(leaf_long.create_adas_camera_msgs(self.frame // leaf_long.ADAS_CAMERA_DIV))
+
+    # the rest of the ADAS' own transmissions, at their stock rates
+    if self.frame % leaf_long.V_CAN_100HZ_DIV == 0:
+      can_sends.append(leaf_long.create_adas_108(self.frame // leaf_long.V_CAN_100HZ_DIV))
+    if self.frame % leaf_long.V_CAN_50HZ_DIV == 0:
+      half = self.frame // leaf_long.V_CAN_50HZ_DIV
+      can_sends.append(leaf_long.create_adas_27a(half, CS.out.vEgo, CS.out.brakePressed))
+      can_sends.append(leaf_long.create_adas_3d0(half))
+    if self.frame % leaf_long.V_CAN_10HZ_DIV == 0:
+      tenth = self.frame // leaf_long.V_CAN_10HZ_DIV
+      can_sends.append(leaf_long.create_adas_4cb())
+      can_sends.append(leaf_long.create_adas_4ed(tenth))
+      can_sends.append(leaf_long.create_adas_53e())
+
     if self.frame % leaf_long.CRUISE_STATE_DIV == 0:
       counters = self.frame // leaf_long.CRUISE_STATE_DIV
       can_sends.append(leaf_long.create_cruise_state(self.packer, CS.out.cruiseState.enabled, self.leaf_hold_latched, counters))

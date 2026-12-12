@@ -154,9 +154,12 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
   its propulsion/regen and friction-brake requests on the chassis bus."""
 
   TX_MSGS = [[0x169, 0], [0x2b1, 0], [0x4cc, 0], [0x30f, 0], [0x75d, 2],
-             [0x180, 1], [0x239, 1], [0x2b0, 1], [0x1c3, 1], [0x28f, 1]]
-  RELAY_MALFUNCTION_ADDRS = {0: (0x169, 0x2b1, 0x4cc, 0x30f), 1: (0x180, 0x239, 0x2b0, 0x1c3, 0x28f)}
-  FWD_BLACKLISTED_ADDRS = {2: [0x169, 0x2b1, 0x4cc, 0x30f]}
+             [0x108, 0], [0x27a, 0], [0x3d0, 0], [0x4cb, 0], [0x4ed, 0], [0x53e, 0],
+             [0x180, 1], [0x239, 1], [0x2b0, 1], [0x1c3, 1], [0x28f, 1], [0x21e, 1],
+             [0x2ca, 1], [0x2cb, 1], [0x2cc, 1], [0x2ec, 1], [0x2ee, 1]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x169, 0x2b1, 0x4cc, 0x30f, 0x108, 0x27a, 0x3d0, 0x4cb, 0x4ed, 0x53e),
+                             1: (0x180, 0x239, 0x2b0, 0x1c3, 0x28f, 0x21e, 0x2ca, 0x2cb, 0x2cc, 0x2ec, 0x2ee)}
+  FWD_BLACKLISTED_ADDRS = {2: [0x169, 0x2b1, 0x4cc, 0x30f, 0x108, 0x27a, 0x3d0, 0x4cb, 0x4ed, 0x53e]}
 
   CHASSIS_BUS = 1
   CRUISE_BUS = 1
@@ -293,6 +296,105 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
     # chassis bus only
     for bus in (0, 2):
       self.assertFalse(self._tx(make_msg(bus, 0x28f, 5, bytes([0, 0, 0x44, 0x50, 0x80]))))
+
+  def test_leaf_long_heartbeat(self):
+    self.safety.set_controls_allowed(True)
+    for counter in range(4):
+      dat = bytes([0, 0, 0, 0, 0, 0, counter, 0x20 | counter])
+      self.assertTrue(self._tx(make_msg(self.CHASSIS_BUS, 0x21e, 8, dat)), dat.hex())
+    # nothing but the counter may move: body stays zero, d7 is 0x20 | counter
+    for dat in (bytes([0x01, 0, 0, 0, 0, 0, 0, 0x20]), bytes([0, 0, 0, 0, 0, 0, 0, 0x21]),
+                bytes([0, 0, 0, 0, 0, 0, 1, 0x20]), bytes([0, 0, 0, 0, 0, 0, 2, 0x23]),
+                bytes([0, 0, 0, 0, 0, 0, 4, 0x24])):
+      self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x21e, 8, dat)), dat.hex())
+    # chassis bus only
+    for bus in (0, 2):
+      self.assertFalse(self._tx(make_msg(bus, 0x21e, 8, bytes([0, 0, 0, 0, 0, 0, 0, 0x20]))))
+
+  def test_leaf_long_vcan_status(self):
+    self.safety.set_controls_allowed(True)
+    vcan_108 = (0x00, 0x85, 0x8F, 0x0A, 0x9B, 0x1E, 0x14, 0x91, 0xB3, 0x36, 0x3C, 0xB9, 0x28, 0xAD, 0xA7, 0x22)
+    # 0x108: only the counter and its table checksum move
+    for c in range(16):
+      self.assertTrue(self._tx(make_msg(0, 0x108, 3, bytes([0x00, c, vcan_108[c]]))))
+    for dat in (bytes([0x01, 0x02, vcan_108[2]]), bytes([0x00, 0x02, 0x00]), bytes([0x00, 0x10, vcan_108[0]])):
+      self.assertFalse(self._tx(make_msg(0, 0x108, 3, dat)), dat.hex())
+
+    # 0x27A: speed + byte-sum checksum
+    def dat27a(speed, counter):
+      dat = bytearray([(speed >> 8) & 0xFF, speed & 0xFF, 0x4D, 0x00, 0x00, counter])
+      dat.append((sum(dat) + 0x7C) & 0xFF)
+      return bytes(dat)
+
+    for c in range(16):
+      self.assertTrue(self._tx(make_msg(0, 0x27A, 7, dat27a(500, c))))
+    bad = bytearray(dat27a(500, 1))
+    bad[6] ^= 0x01
+    self.assertFalse(self._tx(make_msg(0, 0x27A, 7, bytes(bad))))
+    bad = bytearray(dat27a(500, 1))
+    bad[2] = 0x4C
+    self.assertFalse(self._tx(make_msg(0, 0x27A, 7, bytes(bad))))
+    for idx, value in ((5, 0x10), (3, 0x23), (4, 0x01), (2, 0x4C)):
+      bad = bytearray(dat27a(500, 1))
+      bad[idx] = value
+      # keep the checksum consistent so each field is exercised on its own
+      bad[6] = (sum(bad[:6]) + 0x7C) & 0xFF
+      self.assertFalse(self._tx(make_msg(0, 0x27A, 7, bytes(bad))), f"{idx=}")
+    bad = bytearray(dat27a(500, 1))
+    bad[6] ^= 0x01
+    self.assertFalse(self._tx(make_msg(0, 0x27A, 7, bytes(bad))))
+
+    # 0x4ED: static body, counter/checksum nibble pair
+    for c in range(4):
+      self.assertTrue(self._tx(make_msg(0, 0x4ED, 5, bytes([0x0A, 0x0A, 0x01, 0x64, (c << 4) | c]))))
+    for dat in (bytes([0x02, 0x0A, 0x01, 0x64, 0x11]), bytes([0x0A, 0x02, 0x01, 0x64, 0x11]),
+                bytes([0x0A, 0x0A, 0x02, 0x64, 0x11]), bytes([0x0A, 0x0A, 0x01, 0x65, 0x11]),
+                bytes([0x0A, 0x0A, 0x01, 0x64, 0x12])):
+      self.assertFalse(self._tx(make_msg(0, 0x4ED, 5, dat)), dat.hex())
+
+    # 0x53E: only the "camera ok" value
+    self.assertTrue(self._tx(make_msg(0, 0x53E, 1, bytes([0x90]))))
+    self.assertFalse(self._tx(make_msg(0, 0x53E, 1, bytes([0xD0]))))
+
+    # 0x4CB: replayed LKAS settings
+    self.assertTrue(self._tx(make_msg(0, 0x4CB, 8, bytes.fromhex("2820002030002640"))))
+    good = bytearray.fromhex("2820002030002640")
+    for i in range(8):
+      bad = bytearray(good)
+      bad[i] ^= 0x01
+      self.assertFalse(self._tx(make_msg(0, 0x4CB, 8, bytes(bad))), f"{i=}")
+
+    # 0x3D0: replayed, four counter phases only
+    for payload in ("66c8c066ff08", "66c8c066ff19", "66c8c066ff2a", "66c8c066ff3b"):
+      self.assertTrue(self._tx(make_msg(0, 0x3D0, 6, bytes.fromhex(payload))))
+    self.assertFalse(self._tx(make_msg(0, 0x3D0, 6, bytes.fromhex("66c8c066ff09"))))
+    self.assertFalse(self._tx(make_msg(0, 0x3D0, 4, bytes.fromhex("66c8c066"))))
+    self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x2CC, 8, bytes.fromhex("0000001028061717"))))
+    self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x2EC, 8, bytes.fromhex("c8c8000000051616"))))
+
+    # all of them belong to bus 0
+    for addr, length, dat in ((0x108, 3, bytes([0x00, 0x00, 0x00])), (0x53E, 1, bytes([0x90])),
+                              (0x4CB, 8, bytes.fromhex("2820002030002640"))):
+      for bus in (1, 2):
+        self.assertFalse(self._tx(make_msg(bus, addr, length, dat)))
+
+  def test_leaf_long_camera_frames(self):
+    self.safety.set_controls_allowed(True)
+    frames = {
+      0x2CA: ("f11014f81afcdd08", "f11014f81afcdd19", "f11014f81afcdd2a", "f11014f81afcdd3b"),
+      0x2CB: ("0b10000000000006", "0b10000000000017", "0b10000000000028", "0b10000000000039"),
+      0x2CC: ("000000102806", "000000102817", "000000102828", "000000102839"),
+      0x2EC: ("c8c800000005", "c8c800000016", "c8c800000027", "c8c800000038"),
+      0x2EE: ("0002000001001c0f", "0002000001001d10", "0002000001001e11", "0002000001001f12"),
+    }
+    for addr, payloads in frames.items():
+      for payload in payloads:
+        self.assertTrue(self._tx(make_msg(self.CHASSIS_BUS, addr, len(payload) // 2, bytes.fromhex(payload))), payload)
+      bad = bytearray(bytes.fromhex(payloads[0]))
+      bad[-1] ^= 0x01
+      self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, addr, len(bad), bytes(bad))), f"{addr=:#x}")
+      # the same payloads are not allowed on the car bus
+      self.assertFalse(self._tx(make_msg(0, addr, len(payloads[0]) // 2, bytes.fromhex(payloads[0]))))
 
   def test_leaf_long_stock_frames(self):
     # golden stock ZE1 frames: idle is neutral, the friction-brake marker is the max request

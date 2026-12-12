@@ -94,15 +94,84 @@ static void nissan_rx_hook(const CANPacket_t *msg) {
 
 // Leaf alpha longitudinal: the ADAS unit is silenced and openpilot emulates its
 // propulsion/regen (0x2B0) and friction-brake (0x1C3) requests on Chassis CAN 2.
+#define NISSAN_LEAF_V_CAN_BUS 0U
 #define NISSAN_LEAF_CHASSIS_BUS 1U
 #define NISSAN_LEAF_T_MIN 2100U        // most acceleration openpilot may request
 #define NISSAN_LEAF_T_MAX 3415U        // stock friction-brake marker, most deceleration
 #define NISSAN_LEAF_T_INACTIVE 2595U   // stock idle request
 #define NISSAN_LEAF_MAX_BRAKE 659U     // 0x1C3 pressure ceiling (0.5-count units)
 
+static bool nissan_leaf_replayed_frame_valid(const CANPacket_t *msg) {
+  // ADAS frames whose encoding is not fully known: openpilot only ever sends payloads
+  // recorded from a stock unit (four counter phases each). Address, length, payloads.
+  // The TX allowlist pins one length per address, so only the payloads can vary here.
+  static const struct {
+    uint32_t addr;
+    uint8_t len;
+    uint8_t frames[4][8];
+  } replayed[] = {
+    {0x02caU, 8U, {
+                 {0xf1, 0x10, 0x14, 0xf8, 0x1a, 0xfc, 0xdd, 0x08},
+                 {0xf1, 0x10, 0x14, 0xf8, 0x1a, 0xfc, 0xdd, 0x19},
+                 {0xf1, 0x10, 0x14, 0xf8, 0x1a, 0xfc, 0xdd, 0x2a},
+                 {0xf1, 0x10, 0x14, 0xf8, 0x1a, 0xfc, 0xdd, 0x3b},
+               }},
+    {0x02cbU, 8U, {
+                 {0x0b, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06},
+                 {0x0b, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17},
+                 {0x0b, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28},
+                 {0x0b, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x39},
+               }},
+    {0x02ccU, 6U, {
+                 {0x00, 0x00, 0x00, 0x10, 0x28, 0x06, 0x00, 0x00},
+                 {0x00, 0x00, 0x00, 0x10, 0x28, 0x17, 0x00, 0x00},
+                 {0x00, 0x00, 0x00, 0x10, 0x28, 0x28, 0x00, 0x00},
+                 {0x00, 0x00, 0x00, 0x10, 0x28, 0x39, 0x00, 0x00},
+               }},
+    {0x02ecU, 6U, {
+                 {0xc8, 0xc8, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00},
+                 {0xc8, 0xc8, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00},
+                 {0xc8, 0xc8, 0x00, 0x00, 0x00, 0x27, 0x00, 0x00},
+                 {0xc8, 0xc8, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00},
+               }},
+    {0x02eeU, 8U, {
+                 {0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x1c, 0x0f},
+                 {0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x1d, 0x10},
+                 {0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x1e, 0x11},
+                 {0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x1f, 0x12},
+               }},
+    {0x03d0U, 6U, {
+                 {0x66, 0xc8, 0xc0, 0x66, 0xff, 0x08, 0x00, 0x00},
+                 {0x66, 0xc8, 0xc0, 0x66, 0xff, 0x19, 0x00, 0x00},
+                 {0x66, 0xc8, 0xc0, 0x66, 0xff, 0x2a, 0x00, 0x00},
+                 {0x66, 0xc8, 0xc0, 0x66, 0xff, 0x3b, 0x00, 0x00},
+               }},
+  };
+
+  bool valid = false;
+  for (uint32_t i = 0U; i < (sizeof(replayed) / sizeof(replayed[0])); i++) {
+    if (msg->addr == replayed[i].addr) {
+      for (uint32_t f = 0U; f < 4U; f++) {
+        bool same = true;
+        for (uint32_t b = 0U; b < replayed[i].len; b++) {
+          if (msg->data[b] != replayed[i].frames[f][b]) {
+            same = false;
+          }
+        }
+        valid = valid || same;
+      }
+    }
+  }
+  return valid;
+}
+
 static bool nissan_tx_hook(const CANPacket_t *msg) {
   bool tx = true;
   bool violation = false;
+
+  // 0x108 only ever carries a 16-step counter, with this checksum per step.
+  static const uint8_t NISSAN_LEAF_108_CHECKSUMS[16] = {0x00U, 0x85U, 0x8FU, 0x0AU, 0x9BU, 0x1EU, 0x14U, 0x91U,
+                                                        0xB3U, 0x36U, 0x3CU, 0xB9U, 0x28U, 0xADU, 0xA7U, 0x22U};
 
   // The silenced ADAS no longer sends CRUISE_STATE, so the one openpilot emulates in its
   // place is the stock cruise state that enters and exits controls
@@ -160,6 +229,26 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
       }
     }
 
+    // Signal: ADAS_HEARTBEAT, the ADAS keep-alive on this bus. The stock frame carries
+    // nothing but the 2-bit counter: the body is always zero and d7 = 0x20 | counter.
+    if (msg->addr == 0x21eU) {
+      for (uint8_t i = 0U; i < 6U; i++) {
+        if (msg->data[i] != 0U) {
+          violation = true;
+        }
+      }
+      if ((msg->data[6] > 3U) || (msg->data[7] != (uint8_t)(0x20U | msg->data[6]))) {
+        violation = true;
+      }
+    }
+
+    // The front-camera status frames are replayed from stock: only those payloads.
+    if (!nissan_leaf_replayed_frame_valid(msg) && ((msg->addr == 0x2CAU) || (msg->addr == 0x2CBU) ||
+                                                   (msg->addr == 0x2CCU) || (msg->addr == 0x2ECU) ||
+                                                   (msg->addr == 0x2EEU))) {
+      violation = true;
+    }
+
     // Signal: PROPILOT_BRAKE.BRAKE_PRESSURE, friction-brake request
     if (msg->addr == 0x1c3U) {
       uint32_t pressure = ((uint32_t)(msg->data[0] & 0x3FU) << 4U) | (uint32_t)(msg->data[1] >> 4);
@@ -187,6 +276,54 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
       if (!long_allowed && (active || (pressure != 0U))) {
         violation = true;
       }
+    }
+  }
+
+  // The rest of the ADAS' own V-CAN traffic, emulated so the car keeps seeing all of it.
+  if (safety_setup.nissan_leaf_long && (msg->bus == NISSAN_LEAF_V_CAN_BUS)) {
+    // Signal: ADAS_108, only a 16-step counter and its checksum may move.
+    if (msg->addr == 0x108U) {
+      if ((msg->data[0] != 0U) || (msg->data[1] > 15U) ||
+          (msg->data[2] != NISSAN_LEAF_108_CHECKSUMS[msg->data[1]])) {
+        violation = true;
+      }
+    }
+
+    // Signal: ADAS_27A, vehicle speed plus the byte-sum checksum.
+    if (msg->addr == 0x27AU) {
+      uint8_t checksum = 0x7CU;
+      for (uint8_t i = 0U; i < 6U; i++) {
+        checksum += (uint8_t)msg->data[i];
+      }
+      if ((msg->data[2] != 0x4DU) || (msg->data[4] != 0U) || (msg->data[5] > 15U) ||
+          (msg->data[6] != checksum) || (msg->data[3] > 0x22U)) {
+        violation = true;
+      }
+    }
+
+    // Signal: ADAS_4ED, static but for the counter/checksum nibble pair.
+    if (msg->addr == 0x4EDU) {
+      if ((msg->data[0] != 0x0AU) || (msg->data[1] != 0x0AU) || (msg->data[2] != 0x01U) ||
+          (msg->data[3] != 0x64U) || (msg->data[4] != (uint8_t)(((msg->data[4] >> 4) & 0x3U) * 0x11U))) {
+        violation = true;
+      }
+    }
+
+    // Signal: ADAS_53E, camera status. 0x90 = ok, 0xD0 = faulted; we only claim ok.
+    if ((msg->addr == 0x53EU) && (msg->data[0] != 0x90U)) {
+      violation = true;
+    }
+
+    // Signal: LKAS_SETTINGS (0x4CB), static for a whole drive and replayed as recorded.
+    if ((msg->addr == 0x4CBU) && ((msg->data[0] != 0x28U) || (msg->data[1] != 0x20U) || (msg->data[2] != 0x00U) ||
+                                 (msg->data[3] != 0x20U) || (msg->data[4] != 0x30U) || (msg->data[5] != 0x00U) ||
+                                 (msg->data[6] != 0x26U) || (msg->data[7] != 0x40U))) {
+      violation = true;
+    }
+
+    // Signal: ADAS_3D0, replayed from stock like the other front-camera frames.
+    if ((msg->addr == 0x3D0U) && !nissan_leaf_replayed_frame_valid(msg)) {
+      violation = true;
     }
   }
 
@@ -261,6 +398,18 @@ static safety_config nissan_init(uint16_t param) {
     {0x2b0, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // PROPULSION_REQUEST
     {0x1c3, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // PROPILOT_BRAKE
     {0x28f, NISSAN_LEAF_CHASSIS_BUS, 5, .check_relay = true},   // ADAS_STATUS (emulated ADAS)
+    {0x21e, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // ADAS_HEARTBEAT (emulated ADAS)
+    {0x2ca, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // ADAS_CAMERA_2CA (replayed)
+    {0x2cb, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // ADAS_CAMERA_2CB (replayed)
+    {0x2cc, NISSAN_LEAF_CHASSIS_BUS, 6, .check_relay = true},   // ADAS_CAMERA_2CC (replayed)
+    {0x2ec, NISSAN_LEAF_CHASSIS_BUS, 6, .check_relay = true},   // ADAS_CAMERA_2EC (replayed)
+    {0x2ee, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // ADAS_CAMERA_2EE (replayed)
+    {0x108, 0, 3, .check_relay = true},                         // ADAS_108 (emulated ADAS)
+    {0x27a, 0, 7, .check_relay = true},                         // ADAS_27A (emulated ADAS)
+    {0x3d0, 0, 6, .check_relay = true},                         // ADAS_3D0 (replayed)
+    {0x4cb, 0, 8, .check_relay = true},                         // LKAS_SETTINGS (replayed)
+    {0x4ed, 0, 5, .check_relay = true},                         // ADAS_4ED (replayed)
+    {0x53e, 0, 1, .check_relay = true},                         // ADAS_53E (emulated ADAS)
   };
 
   // EPS Location. false = V-CAN, true = C-CAN
