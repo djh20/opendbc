@@ -172,16 +172,27 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
     self.safety.set_safety_hooks(CarParams.SafetyModel.nissan, 0)
     self.safety.init_tests()
 
-  # The cruise state is emulated on the sending side now, so the stock ACC is no
-  # longer what gates controls_allowed.
+  def _cruise_state_msg(self, enabled):
+    # the emulated ADAS CRUISE_STATE: bit 3 is cruise engaged
+    return make_msg(0, 0x30f, 3, bytes([0x08 if enabled else 0x00, 0x00, 0x00]))
+
   def test_enable_control_allowed_from_cruise(self):
-    pass
+    self._tx(self._cruise_state_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._tx(self._cruise_state_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
 
   def test_disable_control_allowed_from_cruise(self):
-    pass
+    self.safety.set_controls_allowed(True)
+    self._tx(self._cruise_state_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
 
   def test_cruise_engaged_prev(self):
-    pass
+    for engaged in (True, False):
+      self._tx(self._cruise_state_msg(engaged))
+      self.assertEqual(engaged, self.safety.get_cruise_engaged_prev())
+      self._tx(self._cruise_state_msg(not engaged))
+      self.assertEqual(not engaged, self.safety.get_cruise_engaged_prev())
 
   def _accel_dat(self, command, active=True, counter=0):
     t = int(command)
@@ -234,6 +245,14 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
     dat[0] ^= 0x01
     self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x2b0, 8, bytes(dat))))
 
+  def test_leaf_long_brake_reserved_bits(self):
+    # bits 7:6 of the first byte are unused by the stock encoder
+    self.safety.set_controls_allowed(True)
+    dat = bytearray(self._brake_dat(0, active=False))
+    dat[0] |= 0x40
+    dat[7] = (0x01 + 0xC3 + sum(dat[:7])) & 0xFF
+    self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x1c3, 8, bytes(dat))))
+
   def test_leaf_long_brake_checksum(self):
     self.safety.set_controls_allowed(True)
     dat = bytearray(self._brake_dat(200))
@@ -246,6 +265,15 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
     self.assertTrue(self._tx(self._brake_msg(0, active=False)))
     self.assertFalse(self._tx(self._accel_msg(2400, active=False)))
     self.assertFalse(self._tx(self._brake_msg(200, active=False)))
+
+  def test_leaf_long_brake_requires_long_allowed(self):
+    # only the neutral, inactive request may go out while openpilot may not actuate
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertTrue(self._tx(self._brake_msg(0, active=False)))
+    self.assertFalse(self._tx(self._brake_msg(0, active=True)))
+    self.assertFalse(self._tx(self._brake_msg(200, active=False)))
+    self.assertFalse(self._tx(self._brake_msg(200, active=True)))
 
   def test_leaf_long_stock_frames(self):
     # golden stock ZE1 frames: idle is neutral, the friction-brake marker is the max request

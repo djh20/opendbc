@@ -95,14 +95,20 @@ static void nissan_rx_hook(const CANPacket_t *msg) {
 // Leaf alpha longitudinal: the ADAS unit is silenced and openpilot emulates its
 // propulsion/regen (0x2B0) and friction-brake (0x1C3) requests on Chassis CAN 2.
 #define NISSAN_LEAF_CHASSIS_BUS 1U
-#define NISSAN_LEAF_T_MIN 2100        // most acceleration openpilot may request
-#define NISSAN_LEAF_T_MAX 3415        // stock friction-brake marker, most deceleration
-#define NISSAN_LEAF_T_INACTIVE 2595   // stock idle request
-#define NISSAN_LEAF_MAX_BRAKE 659     // 0x1C3 pressure ceiling (0.5-count units)
+#define NISSAN_LEAF_T_MIN 2100U        // most acceleration openpilot may request
+#define NISSAN_LEAF_T_MAX 3415U        // stock friction-brake marker, most deceleration
+#define NISSAN_LEAF_T_INACTIVE 2595U   // stock idle request
+#define NISSAN_LEAF_MAX_BRAKE 659U     // 0x1C3 pressure ceiling (0.5-count units)
 
 static bool nissan_tx_hook(const CANPacket_t *msg) {
   bool tx = true;
   bool violation = false;
+
+  // The silenced ADAS no longer sends CRUISE_STATE, so the one openpilot emulates in its
+  // place is the stock cruise state that enters and exits controls
+  if (safety_setup.nissan_leaf_long && (msg->addr == 0x30fU)) {
+    pcm_cruise_check(GET_BIT(msg, 3U));
+  }
 
   // steer cmd checks
   if (msg->addr == 0x169U) {
@@ -128,11 +134,11 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
     // Signal: T = PROPULSION_REQUEST.T, higher = more deceleration. The request
     // must always carry a valid inverse copy and stay inside the stock range.
     if (msg->addr == 0x2b0U) {
-      int command = (msg->data[2] << 4) | (msg->data[1] & 0x0FU);
-      int inverse = ((msg->data[1] >> 4) << 8) | msg->data[0];
+      uint32_t command = ((uint32_t)msg->data[2] << 4U) | (uint32_t)(msg->data[1] & 0x0FU);
+      uint32_t inverse = ((uint32_t)(msg->data[1] >> 4) << 8U) | (uint32_t)msg->data[0];
       bool engaged = GET_BIT(msg, 38U);
 
-      if (command < NISSAN_LEAF_T_MIN || command > NISSAN_LEAF_T_MAX) {
+      if ((command < NISSAN_LEAF_T_MIN) || (command > NISSAN_LEAF_T_MAX)) {
         violation = true;
       }
       if ((inverse ^ command) != 0xFFFU) {
@@ -146,14 +152,14 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
 
     // Signal: PROPILOT_BRAKE.BRAKE_PRESSURE, friction-brake request
     if (msg->addr == 0x1c3U) {
-      int pressure = ((msg->data[0] & 0x3FU) << 4) | (msg->data[1] >> 4);
+      uint32_t pressure = ((uint32_t)(msg->data[0] & 0x3FU) << 4U) | (uint32_t)(msg->data[1] >> 4);
       bool active = GET_BIT(msg, 47U);
 
-      int checksum = 0x01 + 0xC3;
-      for (int i = 0; i < 7; i++) {
-        checksum += msg->data[i];
+      uint8_t checksum = (uint8_t)(0x01U + 0xC3U);
+      for (uint8_t i = 0U; i < 7U; i++) {
+        checksum += (uint8_t)msg->data[i];
       }
-      if ((checksum & 0xFF) != msg->data[7]) {
+      if (checksum != msg->data[7]) {
         violation = true;
       }
       if (pressure > NISSAN_LEAF_MAX_BRAKE) {
@@ -164,11 +170,11 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
         violation = true;
       }
       // not active -> no pressure may be requested
-      if (!active && (pressure != 0)) {
+      if (!active && (pressure != 0U)) {
         violation = true;
       }
       // never request friction braking while openpilot may not actuate
-      if (!long_allowed && (active || (pressure != 0))) {
+      if (!long_allowed && (active || (pressure != 0U))) {
         violation = true;
       }
     }
@@ -219,9 +225,9 @@ static safety_config nissan_init(uint16_t param) {
   };
 
   // Leaf alpha longitudinal: the ADAS unit is silenced, so CRUISE_STATE no longer
-  // comes from the car. openpilot emulates it (and the whole ACC), so the cruise
-  // state is no longer a receiving-side requirement; controls_allowed comes from
-  // the panda heartbeat instead of the stock ACC state.
+  // comes from the car. openpilot emulates it (and the whole ACC), so it is no longer
+  // a receiving-side requirement: the CRUISE_STATE openpilot sends is what enters and
+  // exits controls, see nissan_tx_hook.
   static const RxCheck nissan_leaf_long_rx_checks[] = {
     {.msg = {{0x185, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEER_TORQUE_SENSOR */
     {.msg = {{0x285, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
