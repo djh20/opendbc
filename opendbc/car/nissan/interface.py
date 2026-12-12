@@ -1,4 +1,4 @@
-from opendbc.car import get_safety_config, structs
+from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.nissan.carcontroller import CarController
 from opendbc.car.nissan.carstate import CarState
@@ -60,6 +60,18 @@ class CarInterface(CarInterfaceBase):
     ret.intelligentCruiseButtonManagementAvailable = candidate != CAR.NISSAN_ALTIMA
 
     return ret
+
+  def update(self, can_packets):
+    ret, ret_sp = CarInterfaceBase.update(self, can_packets)
+
+    if self.CP.openpilotLongitudinalControl:
+      # The ADAS unit is the only transmitter on its own V-CAN segment, so silencing it
+      # leaves that bus legitimately dead: it must not count as a missing or invalid bus.
+      live_buses = [cp for bus, cp in self.can_parsers.items() if bus != Bus.adas]
+      ret.canValid = all(cp.can_valid for cp in live_buses)
+      ret.canTimeout = any(cp.bus_timeout for cp in live_buses)
+
+    return ret, ret_sp
 
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send):

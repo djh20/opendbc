@@ -1,7 +1,9 @@
+import time
 import unittest
 
 from opendbc.can import CANPacker
 from opendbc.car import DT_CTRL, Bus, gen_empty_fingerprint, structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.nissan.interface import CarInterface
 from opendbc.car.nissan.values import CAR, DBC
 from opendbc.car.nissan.nissancan import nissan_checksum
@@ -180,6 +182,49 @@ class TestNissanLeafLong(unittest.TestCase):
                          for m in can_sends if m[2] == leaf_long.CHASSIS_BUS))
     self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
 
+  def test_silent_adas_bus_is_not_a_fault(self):
+    # the ADAS unit is the only transmitter on its own V-CAN segment, so once it is
+    # silenced that bus is dead by design and must not look like a broken harness
+    for _ in range(70):
+      self._step()
+
+    self.assertTrue(self.CI.can_parsers[Bus.adas].bus_timeout)
+    self.assertFalse(self.CI.can_parsers[Bus.adas].can_valid)
+    self.assertFalse(self.CI.CS.out.canTimeout)
+    live_buses = [cp for bus, cp in self.CI.can_parsers.items() if bus != Bus.adas]
+    self.assertEqual(all(cp.can_valid for cp in live_buses), self.CI.CS.out.canValid)
+
+  def test_adas_resuming_hands_longitudinal_back(self):
+    self._step()
+    self._press()
+    self.assertTrue(self.CI.CS.out.cruiseState.enabled)
+
+    adas_msg = self.packer.make_can_msg("CRUISE_STATE", 2, {"CRUISE_ENABLED": 1, "COUNTER": 0, "CHECKSUM": 0})
+
+    # a single frame is not enough: while the relay is still closed our own 0x30F is
+    # received back on the ADAS segment
+    self.CI.update([(self.now, [adas_msg])])
+    self.assertIs(True, leaf_long.adas_disabled)
+    self.assertFalse(self.CI.CS.out.accFaulted)
+
+    # but sustained CRUISE_STATE means the unit itself is back
+    time.sleep(leaf_long.ADAS_RESUME_CONFIRM_S + 0.1)
+    self.CI.update([(self.now, [adas_msg])])
+    self.assertIs(False, leaf_long.adas_disabled)
+    self.assertTrue(self.CI.CS.out.accFaulted)
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    _, can_sends = self.CI.apply(cc.as_reader(), structs.CarControlSP(), self.now)
+    self.assertFalse(any(m[0] in (0x2b0, 0x1c3, 0x30f) for m in can_sends))
+
+  def test_dead_bus_is_still_a_fault_without_alpha_long(self):
+    CI = _make_interface(alpha_long=False)
+    for i in range(70):
+      CI.update([(i * int(DT_CTRL * 1e9), self._msgs())])
+    self.assertTrue(CI.CS.out.canTimeout)
+
   def test_no_emulation_when_alpha_long_disabled(self):
     leaf_long.set_adas_disabled(True)
     CI = _make_interface(alpha_long=False)
@@ -190,6 +235,33 @@ class TestNissanLeafLong(unittest.TestCase):
     cc.longActive = True
     _, can_sends = CI.apply(cc.as_reader(), structs.CarControlSP(), 0)
     self.assertFalse(any(m[0] in (0x2b0, 0x1c3, 0x30f) for m in can_sends))
+
+
+class TestLeafLongAdasTakeover(unittest.TestCase):
+  def tearDown(self):
+    leaf_long.set_adas_disabled(None)
+
+  def test_adas_silent(self):
+    self.assertTrue(leaf_long.adas_silent(lambda wait_for_one=False: [], duration=0.01))
+    # the car keeps talking on its own buses, that is not the ADAS
+    car = [[CanData(0x239, bytes(8), 0), CanData(0x1c3, bytes(8), 1)]]
+    self.assertTrue(leaf_long.adas_silent(lambda wait_for_one=False: car, duration=0.01))
+    adas = [[CanData(0x30f, bytes(3), 2)]]
+    self.assertFalse(leaf_long.adas_silent(lambda wait_for_one=False: adas, duration=0.01))
+
+  def test_takeover_accepts_silence_without_a_response(self):
+    # the unit answers only after it stopped transmitting: silence is the real signal
+    sent = []
+    ok = leaf_long.init_adas(lambda wait_for_one=False: [], lambda msgs: sent.append(msgs))
+    self.assertTrue(ok)
+    self.assertIs(True, leaf_long.adas_disabled)
+    self.assertEqual(0x75d, sent[0][0].address)
+    self.assertEqual(b"\x10\x85", sent[0][0].dat[1:3])
+
+  def test_takeover_fails_when_the_adas_keeps_talking(self):
+    ok = leaf_long.init_adas(lambda wait_for_one=False: [[CanData(0x30f, bytes(3), 2)]], lambda msgs: None)
+    self.assertFalse(ok)
+    self.assertIs(False, leaf_long.adas_disabled)
 
 
 if __name__ == "__main__":

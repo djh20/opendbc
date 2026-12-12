@@ -14,6 +14,8 @@ the cruise state on V-CAN (0x30F) and keeps the ProPILOT HUD alive (0x2B1,
 
 This is sunnypilot-only and only used when alpha longitudinal is enabled.
 """
+import time
+
 import numpy as np
 
 from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
@@ -35,6 +37,16 @@ ADAS_DEFAULT_REQUEST = b"\x10\x81"  # KWP default session: resumes normal CAN TX
 ADAS_POSITIVE_RESPONSE = b"\x50"
 ADAS_TESTER_PRESENT = bytes([0x02, 0x3e, 0x00]) + bytes(5)
 ADAS_TESTER_PRESENT_INTERVAL_S = 2.0
+# The unit stops its regular transmissions before it answers the session request,
+# which takes ~0.3 s on a ZE1, so the stock 0.1 s query timeout is far too short.
+ADAS_SESSION_TIMEOUT_S = 1.0
+# Window used to confirm the unit went quiet when the answer itself was missed.
+ADAS_SILENCE_WINDOW_S = 0.3
+# How long CRUISE_STATE has to keep arriving on the ADAS segment before the unit is
+# considered back. A single frame is not enough: while the harness relay is still
+# closed, our own 0x30F is received back on that segment, and the relay only opens a
+# few ms after ControlsReady, i.e. right around our first frame.
+ADAS_RESUME_CONFIRM_S = 0.5
 
 # Leaving the programming session faults the car until it is restarted, so the
 # session is opened once at init and kept alive with tester present while onroad.
@@ -307,6 +319,17 @@ class LeafLongState:
     self._pending_adjust = None
 
 
+def adas_silent(can_recv: CanRecvCallable, duration: float = ADAS_SILENCE_WINDOW_S) -> bool:
+  """Whether nothing at all is being received on the ADAS' own V-CAN segment."""
+  end = time.monotonic() + duration
+  while time.monotonic() < end:
+    for packets in can_recv(wait_for_one=True) or []:
+      for msg in packets:
+        if msg.src == ADAS_TESTER_PRESENT_BUS:
+          return False
+  return True
+
+
 def init_adas(can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
   """Open the ADAS programming session. Returns True when the unit stopped sending."""
   from opendbc.car.carlog import carlog
@@ -315,10 +338,17 @@ def init_adas(can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
   try:
     query = IsoTpParallelQuery(can_send, can_recv, ADAS_SESSION_BUS, [ADAS_ECU_ADDR],
                                [ADAS_SESSION_REQUEST], [ADAS_POSITIVE_RESPONSE], response_offset=0x20)
-    ok = bool(query.get_data(0.1))
+    ok = bool(query.get_data(ADAS_SESSION_TIMEOUT_S))
   except Exception:
     carlog.exception("Nissan Leaf: ADAS session request failed")
     ok = False
+
+  if not ok:
+    # The unit answers only after it has shut its own transmissions down, so a missed
+    # response can still mean the takeover worked. Silence is what actually matters:
+    # an ADAS that is still talking means the request was not accepted.
+    ok = adas_silent(can_recv)
+    carlog.warning(f"Nissan Leaf: no session response, ADAS {'silent' if ok else 'still transmitting'}")
 
   set_adas_disabled(ok)
   if not ok:
@@ -331,7 +361,7 @@ def deinit_adas(can_recv: CanRecvCallable, can_send: CanSendCallable) -> None:
   try:
     query = IsoTpParallelQuery(can_send, can_recv, ADAS_SESSION_BUS, [ADAS_ECU_ADDR],
                                [ADAS_DEFAULT_REQUEST], [ADAS_POSITIVE_RESPONSE], response_offset=0x20)
-    query.get_data(0.1)
+    query.get_data(ADAS_SESSION_TIMEOUT_S)
   except Exception:
     pass
   set_adas_disabled(None)

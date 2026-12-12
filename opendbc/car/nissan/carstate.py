@@ -1,8 +1,10 @@
 import copy
+import time
 from collections import deque
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.nissan.values import CAR, DBC, CarControllerParams
 from opendbc.sunnypilot.car.nissan import leaf_long
@@ -31,6 +33,7 @@ class CarState(CarStateBase, CarStateExt):
     # the cruise state it used to provide. The controller writes back force_cancel.
     self.leaf_long = leaf_long.LeafLongState()
     self.leaf_long_force_cancel = False
+    self.adas_seen_since: float | None = None
     self.hud_settings_msg = {}
     self.propulsion_feedback_msg = {}
 
@@ -143,7 +146,9 @@ class CarState(CarStateBase, CarStateExt):
     if self.CP.openpilotLongitudinalControl:
       self.hud_settings_msg = copy.copy(cp.vl["HUD_SETTINGS"])
       self.propulsion_feedback_msg = copy.copy(cp.vl["PROPULSION_FEEDBACK"])
-      self._update_leaf_long(ret)
+      # any signal value in this batch means the ADAS is transmitting CRUISE_STATE again
+      adas_transmitting = any(len(vals) for vals in cp_adas.vl_all.get("CRUISE_STATE", {}).values())
+      self._update_leaf_long(ret, adas_transmitting)
 
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
@@ -154,7 +159,7 @@ class CarState(CarStateBase, CarStateExt):
 
     return ret, ret_sp
 
-  def _update_leaf_long(self, ret: structs.CarState) -> None:
+  def _update_leaf_long(self, ret: structs.CarState, adas_transmitting: bool) -> None:
     if leaf_long.adas_disabled is False:
       # Could not silence the ADAS: it is still driving, so refuse to engage.
       ret.accFaulted = True
@@ -162,6 +167,19 @@ class CarState(CarStateBase, CarStateExt):
     if leaf_long.adas_disabled is None:
       # init() has not run yet; the stock ADAS is still sending the cruise state.
       return
+
+    if adas_transmitting:
+      if self.adas_seen_since is None:
+        self.adas_seen_since = time.monotonic()
+      elif time.monotonic() - self.adas_seen_since > leaf_long.ADAS_RESUME_CONFIRM_S:
+        # The programming session dropped and the unit is driving again. Hand control
+        # back: emulating on top of it would put two ECUs on the same id.
+        carlog.error("Nissan Leaf: ADAS unit is transmitting again, giving longitudinal back to it")
+        leaf_long.set_adas_disabled(False)
+        ret.accFaulted = True
+        return
+    else:
+      self.adas_seen_since = None
 
     # The ADAS unit is silenced, so the cruise state and set speed it used to send
     # are produced here from the wheel buttons instead.
