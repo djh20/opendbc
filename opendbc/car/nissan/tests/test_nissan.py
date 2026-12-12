@@ -223,6 +223,20 @@ class TestNissanLeafLong(unittest.TestCase):
     live_buses = [cp for bus, cp in self.CI.can_parsers.items() if bus != Bus.adas]
     self.assertEqual(all(cp.can_valid for cp in live_buses), self.CI.CS.out.canValid)
 
+  def test_eps_lkas_state_is_reported(self):
+    # the EPS cancels (11) and then inhibits (14) LKAS; openpilot has to stop pretending
+    def step_with_status(status):
+      self._step()
+      msg = self.packer.make_can_msg("STEER_TORQUE_SENSOR", 0, {"LKAS_STATUS": status})
+      self.CI.update([(self.now, [msg])])
+      return self.CI.CS.out
+
+    for status, temporary, permanent in ((5, False, False), (6, False, False), (9, True, False),
+                                         (11, True, False), (14, False, True)):
+      cs = step_with_status(status)
+      self.assertEqual(temporary, cs.steerFaultTemporary, status)
+      self.assertEqual(permanent, cs.steerFaultPermanent, status)
+
   def test_adas_resuming_hands_longitudinal_back(self):
     self._step()
     self._press()
