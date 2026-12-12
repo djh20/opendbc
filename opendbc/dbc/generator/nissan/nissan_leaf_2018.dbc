@@ -35,6 +35,19 @@ BO_ 569 CRUISE_THROTTLE: 8 XXX
  SG_ unknown_b4_6 : 38|1@0+ (1,0) [0|1] "" XXX
  SG_ unknown_b4_7 : 39|1@0+ (1,0) [0|1] "" XXX
 
+BO_ 655 ADAS_STATUS: 5 XXX
+ SG_ SET_ME_0X00_B0 : 7|8@0+ (1,0) [0|0] "" XXX
+ SG_ SET_ME_0X00_B1 : 15|8@0+ (1,0) [0|0] "" XXX
+ SG_ SET_ME_0X04 : 18|1@0+ (1,0) [0|1] "" XXX
+ SG_ ACC_ENGAGED : 22|1@0+ (1,0) [0|1] "" XXX
+ SG_ AVAILABLE : 28|1@0+ (1,0) [0|1] "" XXX
+ SG_ SET_ME_0X40 : 30|1@0+ (1,0) [0|1] "" XXX
+ SG_ COUNTER : 32|2@1+ (1,0) [0|3] "" XXX
+ SG_ SET_ME_0X80 : 39|1@0+ (1,0) [0|1] "" XXX
+
+VAL_ 655 ACC_ENGAGED 0 "ACC not engaged" 1 "ACC engaged" ;
+VAL_ 655 AVAILABLE 0 "Cruise unavailable" 1 "Cruise available" ;
+
 BO_ 640 CANCEL_MSG: 8 XXX
   SG_ CANCEL_SEATBELT : 1|1@0+ (1,0) [0|1] "" XXX
   SG_ NEW_SIGNAL_1 : 7|6@0+ (1,0) [0|63] "" XXX
@@ -103,3 +116,8 @@ CM_ SG_ 384 B5 "d5, forwarded unmodified.";
 CM_ SG_ 384 B6 "d6, forwarded unmodified.";
 
 VAL_ 1057 GEAR_SHIFTER 7 "B" 4 "D" 3 "N" 2 "R" 1 "P" ;
+
+CM_ "ADAS_STATUS: ADAS -> CCM ACC status, 50 Hz, on Chassis CAN 2. Found by comparing stock"
+CM_ " rlogs with the ADAS silenced: b2 bit6 is the ACC engaged flag (it flips with the"
+CM_ " 0x2B0 engaged bit) and b3 bit4 mirrors CRUISE_AVAILABLE from 0x239. Nothing else"
+CM_ " moves apart from the 2-bit counter in b4, which always carries bit7 set.";

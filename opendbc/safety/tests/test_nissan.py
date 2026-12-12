@@ -154,8 +154,8 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
   its propulsion/regen and friction-brake requests on the chassis bus."""
 
   TX_MSGS = [[0x169, 0], [0x2b1, 0], [0x4cc, 0], [0x30f, 0], [0x75d, 2],
-             [0x180, 1], [0x239, 1], [0x2b0, 1], [0x1c3, 1]]
-  RELAY_MALFUNCTION_ADDRS = {0: (0x169, 0x2b1, 0x4cc, 0x30f), 1: (0x180, 0x239, 0x2b0, 0x1c3)}
+             [0x180, 1], [0x239, 1], [0x2b0, 1], [0x1c3, 1], [0x28f, 1]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x169, 0x2b1, 0x4cc, 0x30f), 1: (0x180, 0x239, 0x2b0, 0x1c3, 0x28f)}
   FWD_BLACKLISTED_ADDRS = {2: [0x169, 0x2b1, 0x4cc, 0x30f]}
 
   CHASSIS_BUS = 1
@@ -274,6 +274,25 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
     self.assertFalse(self._tx(self._brake_msg(0, active=True)))
     self.assertFalse(self._tx(self._brake_msg(200, active=False)))
     self.assertFalse(self._tx(self._brake_msg(200, active=True)))
+
+  def test_leaf_long_adas_status(self):
+    self.safety.set_controls_allowed(True)
+    # stock shape: b2 bit6 engaged, b3 bit4 available, b4 is 0x80 | counter
+    for engaged in (False, True):
+      for available in (False, True):
+        for counter in range(4):
+          dat = bytes([0x00, 0x00, 0x04 | (0x40 if engaged else 0),
+                       0x40 | (0x10 if available else 0), 0x80 | counter])
+          self.assertTrue(self._tx(make_msg(self.CHASSIS_BUS, 0x28f, 5, dat)))
+    # the flags and the counter are all that may move
+    for dat in (bytes([0x01, 0x00, 0x44, 0x50, 0x80]), bytes([0x00, 0x01, 0x44, 0x50, 0x80]),
+                bytes([0x00, 0x00, 0x40, 0x50, 0x80]),
+                bytes([0x00, 0x00, 0x44, 0x10, 0x80]), bytes([0x00, 0x00, 0x44, 0x50, 0x00]),
+                bytes([0x00, 0x00, 0x44, 0x50, 0x84])):
+      self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x28f, 5, dat)), dat.hex())
+    # chassis bus only
+    for bus in (0, 2):
+      self.assertFalse(self._tx(make_msg(bus, 0x28f, 5, bytes([0, 0, 0x44, 0x50, 0x80]))))
 
   def test_leaf_long_stock_frames(self):
     # golden stock ZE1 frames: idle is neutral, the friction-brake marker is the max request

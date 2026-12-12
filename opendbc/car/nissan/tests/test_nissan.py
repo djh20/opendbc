@@ -143,8 +143,16 @@ class TestNissanLeafLong(unittest.TestCase):
     for key in ((0x2b0, leaf_long.CHASSIS_BUS), (0x1c3, leaf_long.CHASSIS_BUS),
                 (0x30f, leaf_long.V_CAN_BUS), (0x2b1, leaf_long.V_CAN_BUS),
                 (0x4cc, leaf_long.V_CAN_BUS), (0x239, leaf_long.CHASSIS_BUS),
-                (0x180, leaf_long.CHASSIS_BUS), (0x75D, leaf_long.ADAS_TESTER_PRESENT_BUS)):
+                (0x180, leaf_long.CHASSIS_BUS), (0x28f, leaf_long.CHASSIS_BUS),
+                (0x75D, leaf_long.ADAS_TESTER_PRESENT_BUS)):
       self.assertTrue(key in sent, key)
+
+    # the CCM only acts on our requests once the ADAS status says ACC is engaged
+    status = sent[(0x28f, leaf_long.CHASSIS_BUS)]
+    self.assertEqual(len(status), 5)
+    self.assertEqual(status[0], 0)
+    self.assertEqual(status[1], 0)
+    self.assertTrue(status[4] & 0x80)                 # always set in the stock frames
 
     cruise_state = sent[(0x30f, leaf_long.V_CAN_BUS)]
     self.assertEqual(len(cruise_state), 3)
@@ -158,6 +166,27 @@ class TestNissanLeafLong(unittest.TestCase):
     brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
     self.assertEqual(brake[7], (0x01 + 0xC3 + sum(brake[:7])) & 0xFF)
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
+
+  def test_adas_status_follows_cruise_state(self):
+    def status():
+      cc = structs.CarControl()
+      cc.enabled = True
+      cc.latActive = True
+      cc.longActive = True
+      cc.actuators.accel = 0.0
+      cc.actuators.longControlState = LongCtrlState.pid
+      # 50 Hz: not in every frame
+      for _ in range(leaf_long.ADAS_STATUS_DIV):
+        sent = {m[0]: m[1] for m in self._step(cc) if m[2] == leaf_long.CHASSIS_BUS}
+        if 0x28f in sent:
+          return sent[0x28f]
+      raise AssertionError("ADAS_STATUS not sent")
+
+    self.assertFalse(status()[2] & 0x40)
+    self._press()  # SET engages the emulated cruise
+    dat = status()
+    self.assertTrue(dat[2] & 0x40)
+    self.assertTrue(dat[3] & 0x10)
 
   def test_friction_brake_and_standstill_hold(self):
     cc = structs.CarControl()

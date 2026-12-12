@@ -93,6 +93,11 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       leaf_long.create_brake_command(pressure, self.frame, active and pressure > 0, brake_mode),
     ]
 
+    if self.frame % leaf_long.ADAS_STATUS_DIV == 0:
+      status_counters = self.frame // leaf_long.ADAS_STATUS_DIV
+      can_sends.append(leaf_long.create_adas_status(self.packer, CS.out.cruiseState.enabled,
+                                                    CS.out.cruiseState.available, status_counters))
+
     if self.frame % leaf_long.CRUISE_STATE_DIV == 0:
       counters = self.frame // leaf_long.CRUISE_STATE_DIV
       can_sends.append(leaf_long.create_cruise_state(self.packer, CS.out.cruiseState.enabled, self.leaf_hold_latched, counters))

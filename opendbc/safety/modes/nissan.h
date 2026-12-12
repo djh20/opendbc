@@ -131,6 +131,16 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
   if (safety_setup.nissan_leaf_long && (msg->bus == NISSAN_LEAF_CHASSIS_BUS)) {
     const bool long_allowed = get_longitudinal_allowed();
 
+    // Signal: ADAS_STATUS, the ACC state the CCM needs before it will act on a request.
+    // Only the state flags and the counter move in the stock frames.
+    if (msg->addr == 0x28fU) {
+      if ((msg->data[0] != 0U) || (msg->data[1] != 0U) ||
+          ((msg->data[2] & 0xBFU) != 0x04U) || ((msg->data[3] & 0xEFU) != 0x40U) ||
+          ((msg->data[4] & 0x7CU) != 0U) || (GET_BIT(msg, 39U) == 0U)) {
+        violation = true;
+      }
+    }
+
     // Signal: T = PROPULSION_REQUEST.T, higher = more deceleration. The request
     // must always carry a valid inverse copy and stay inside the stock range.
     if (msg->addr == 0x2b0U) {
@@ -250,6 +260,7 @@ static safety_config nissan_init(uint16_t param) {
     {0x239, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // CRUISE_THROTTLE forward
     {0x2b0, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // PROPULSION_REQUEST
     {0x1c3, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // PROPILOT_BRAKE
+    {0x28f, NISSAN_LEAF_CHASSIS_BUS, 5, .check_relay = true},   // ADAS_STATUS (emulated ADAS)
   };
 
   // EPS Location. false = V-CAN, true = C-CAN

@@ -79,6 +79,7 @@ STOP_V_EGO = 0.5                   # m/s, below which the standstill hold is bui
 CRUISE_THROTTLE_DIV = 2            # every other 100 Hz frame -> 50 Hz
 PROPULSION_FEEDBACK_DIV = 1        # every frame -> 100 Hz
 CRUISE_STATE_DIV = 10              # -> 10 Hz
+ADAS_STATUS_DIV = 2                # -> 50 Hz, ACC status the CCM needs to act
 HUD_DIV = 2                        # -> 50 Hz
 HUD_INFO_DIV = 50                  # -> 2 Hz
 
@@ -145,6 +146,22 @@ def create_brake_command(pressure: int, counter: int, active: bool, brake_mode: 
   dat[6] = 0xFF
   dat[7] = (0x01 + 0xC3 + sum(dat[:7])) & 0xFF
   return CanData(0x1C3, bytes(dat), CHASSIS_BUS)
+
+
+def create_adas_status(packer, engaged: bool, available: bool, counter: int):
+  """0x28F: the ADAS telling the CCM that ACC is engaged. Only the ADAS talks to the
+  CCM on Chassis CAN 2, so without this the CCM ignores the 0x2B0/0x1C3 requests."""
+  values = {
+    "SET_ME_0X00_B0": 0,
+    "SET_ME_0X00_B1": 0,
+    "SET_ME_0X04": 1,
+    "ACC_ENGAGED": int(engaged),
+    "AVAILABLE": int(available),
+    "SET_ME_0X40": 1,
+    "COUNTER": counter % 4,
+    "SET_ME_0X80": 1,
+  }
+  return packer.make_can_msg("ADAS_STATUS", CHASSIS_BUS, values)
 
 
 def create_cruise_state(packer, enabled: bool, standstill: bool, counter: int):
