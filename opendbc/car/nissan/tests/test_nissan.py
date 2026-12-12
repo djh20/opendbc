@@ -196,6 +196,27 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertNotIn(0x2B0, addrs)
     self.assertNotIn(0x1C3, addrs)
 
+  def test_takeover_keeps_chassis_alive_once_silencing_starts(self):
+    # The VCM watches the ADAS on Chassis CAN 2 and latches the inhibit ~0.25 s after
+    # it goes quiet, so neutral chassis frames must be emitted as soon as we start
+    # silencing - not only after the silence is confirmed.
+    leaf_long.set_adas_disabled(None)
+    self.CI = _make_interface()
+    self._step()  # starts the takeover timer
+    self.CI.CC.leaf_takeover_start -= leaf_long.TAKEOVER_WARMUP_S + 0.1
+    can_sends = []
+    for _ in range(4):  # cover the divided status/heartbeat emission
+      can_sends += self._step()
+
+    sent = {(m[0], m[2]): m[1] for m in can_sends}
+    for key in ((0x2b0, leaf_long.CHASSIS_BUS), (0x1c3, leaf_long.CHASSIS_BUS),
+                (0x28f, leaf_long.CHASSIS_BUS)):
+      self.assertIn(key, sent)
+    # not engaged yet -> only the neutral idle request goes out
+    accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
+    self.assertEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
+    self.assertFalse(accel[4] & 0x40)
+
   def test_adas_status_follows_cruise_state(self):
     def status():
       cc = structs.CarControl()

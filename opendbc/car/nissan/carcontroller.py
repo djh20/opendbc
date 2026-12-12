@@ -79,16 +79,24 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       steer_hud_alert = CC.hudControl.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw)
       can_sends.append(leaf_long.create_hud_info(self.packer, steer_hud_alert))
 
-    if takeover:
+    warmed = now - self.leaf_takeover_start >= leaf_long.TAKEOVER_WARMUP_S
+
+    # Chassis frames must never stop: the VCM watches the ADAS on Chassis CAN 2 and
+    # latches an ACC inhibit (0x239 b4 bit7) ~0.25 s after those frames go quiet. So
+    # start emitting them the instant we silence the ADAS (neutral, since openpilot is
+    # not engaged yet) rather than waiting for the silence confirmation - the brief
+    # overlap with the shutting-down ADAS is tolerated by the panda's 2 s relay window
+    # and the frames carry the same idle request.
+    if emulating or (takeover and warmed):
+      can_sends.extend(self._leaf_long_chassis(CC, CS))
+
+    if takeover and warmed:
       # Only silence the ADAS once the harness relay has switched to car safety mode,
       # so its silence is on the isolated ADAS-side bus. Retry until CarState confirms
       # it went quiet.
-      if now - self.leaf_takeover_start >= leaf_long.TAKEOVER_WARMUP_S:
-        leaf_long.set_takeover_started()
-        if self.frame % int(leaf_long.ADAS_SESSION_RETRY_INTERVAL_S / DT_CTRL) == 0:
-          can_sends.append(leaf_long.create_session_request())
-    elif emulating:
-      can_sends.extend(self._leaf_long_chassis(CC, CS))
+      leaf_long.set_takeover_started()
+      if self.frame % int(leaf_long.ADAS_SESSION_RETRY_INTERVAL_S / DT_CTRL) == 0:
+        can_sends.append(leaf_long.create_session_request())
 
     if self.frame % int(leaf_long.ADAS_TESTER_PRESENT_INTERVAL_S / DT_CTRL) == 0:
       can_sends.append(leaf_long.create_tester_present())
