@@ -6,7 +6,7 @@ from opendbc.sunnypilot.car.nissan.values import NissanSafetyFlagsSP
 from opendbc.car.structs import CarParams
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.libsafety import libsafety_py
-from opendbc.safety.tests.common import CANPackerSafety
+from opendbc.safety.tests.common import CANPackerSafety, make_msg
 class TestNissanSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
 
   DBC = "nissan_x_trail_2017_generated"
@@ -147,5 +147,127 @@ class TestNissanLeafSafety(TestNissanSafety):
         args = {} if btn is None else {btn: 1}
         tx = self._tx(self._acc_button_cmd(**args))
         self.assertEqual(tx, should_tx)
+
+
+class TestNissanLeafLongSafety(TestNissanLeafSafety):
+  """Leaf with alpha longitudinal: the ADAS unit is silenced and openpilot emulates
+  its propulsion/regen and friction-brake requests on the chassis bus."""
+
+  TX_MSGS = [[0x169, 0], [0x2b1, 0], [0x4cc, 0], [0x30f, 0], [0x75d, 2],
+             [0x180, 1], [0x239, 1], [0x2b0, 1], [0x1c3, 1]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x169, 0x2b1, 0x4cc, 0x30f), 1: (0x180, 0x239, 0x2b0, 0x1c3)}
+  FWD_BLACKLISTED_ADDRS = {2: [0x169, 0x2b1, 0x4cc, 0x30f]}
+
+  CHASSIS_BUS = 1
+  CRUISE_BUS = 1
+  T_MIN = 2100
+  T_MAX = 3415
+  T_INACTIVE = 2595
+  MAX_BRAKE = 659
+
+  def setUp(self):
+    self.packer = CANPackerSafety("nissan_leaf_2018_generated")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(NissanSafetyFlagsSP.LEAF | NissanSafetyFlagsSP.LEAF_LONG)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.nissan, 0)
+    self.safety.init_tests()
+
+  # The cruise state is emulated on the sending side now, so the stock ACC is no
+  # longer what gates controls_allowed.
+  def test_enable_control_allowed_from_cruise(self):
+    pass
+
+  def test_disable_control_allowed_from_cruise(self):
+    pass
+
+  def test_cruise_engaged_prev(self):
+    pass
+
+  def _accel_dat(self, command, active=True, counter=0):
+    t = int(command)
+    inverse = (~t) & 0xFFF
+    aux = 2 if t == self.T_MAX else 0
+    return bytes([
+      inverse & 0xFF,
+      (((inverse >> 8) & 0xF) << 4) | (t & 0xF),
+      (t >> 4) & 0xFF,
+      0xAC,
+      (0x40 if active else 0x00) | 0x1B,
+      0x00,
+      ((counter & 0xF) << 4) | 0x0E,
+      (aux << 2) | ((~aux) & 0x3),
+    ])
+
+  def _accel_msg(self, command, active=True, counter=0):
+    return make_msg(self.CHASSIS_BUS, 0x2b0, 8, self._accel_dat(command, active, counter))
+
+  def _brake_dat(self, pressure, active=True, brake_mode=False, counter=0):
+    pressure = int(pressure)
+    dat = bytearray(8)
+    dat[0] = (pressure >> 4) & 0x3F
+    dat[1] = (pressure & 0xF) << 4
+    dat[4] = 0x64
+    dat[5] = (0x80 if active else 0) | (0x04 if brake_mode else 0) | (counter & 0x3)
+    dat[6] = 0xFF
+    dat[7] = (0x01 + 0xC3 + sum(dat[:7])) & 0xFF
+    return bytes(dat)
+
+  def _brake_msg(self, pressure, active=True, brake_mode=False, counter=0):
+    return make_msg(self.CHASSIS_BUS, 0x1c3, 8, self._brake_dat(pressure, active, brake_mode, counter))
+
+  def test_leaf_long_gas_limits(self):
+    self.safety.set_controls_allowed(True)
+    for command in range(0, 4096, 32):
+      should_tx = self.T_MIN <= command <= self.T_MAX
+      self.assertEqual(should_tx, self._tx(self._accel_msg(command)), msg=f"T={command}")
+
+  def test_leaf_long_brake_limits(self):
+    self.safety.set_controls_allowed(True)
+    for pressure in range(0, 1024, 16):
+      should_tx = pressure <= self.MAX_BRAKE
+      self.assertEqual(should_tx, self._tx(self._brake_msg(pressure, active=pressure > 0)),
+                       msg=f"pressure={pressure}")
+
+  def test_leaf_long_inverse_copy(self):
+    self.safety.set_controls_allowed(True)
+    dat = bytearray(self._accel_dat(2400))
+    dat[0] ^= 0x01
+    self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x2b0, 8, bytes(dat))))
+
+  def test_leaf_long_brake_checksum(self):
+    self.safety.set_controls_allowed(True)
+    dat = bytearray(self._brake_dat(200))
+    dat[7] ^= 0x01
+    self.assertFalse(self._tx(make_msg(self.CHASSIS_BUS, 0x1c3, 8, bytes(dat))))
+
+  def test_leaf_long_disengaged_is_neutral(self):
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(self._accel_msg(self.T_INACTIVE, active=False)))
+    self.assertTrue(self._tx(self._brake_msg(0, active=False)))
+    self.assertFalse(self._tx(self._accel_msg(2400, active=False)))
+    self.assertFalse(self._tx(self._brake_msg(200, active=False)))
+
+  def test_leaf_long_stock_frames(self):
+    # golden stock ZE1 frames: idle is neutral, the friction-brake marker is the max request
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(make_msg(self.CHASSIS_BUS, 0x2b0, 8, bytes.fromhex("dc53a2ac1b000e03"))))
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(make_msg(self.CHASSIS_BUS, 0x2b0, 8, bytes.fromhex("a827d5ac5b000e09"))))
+    self.assertTrue(self._tx(make_msg(self.CHASSIS_BUS, 0x1c3, 8, bytes.fromhex("000000006400ff27"))))
+
+  def test_leaf_long_requires_chassis_bus(self):
+    # the same frames on any other bus are not whitelisted
+    self.safety.set_controls_allowed(True)
+    for bus in (0, 2):
+      self.assertFalse(self._tx(make_msg(bus, 0x2b0, 8, self._accel_dat(2400))))
+      self.assertFalse(self._tx(make_msg(bus, 0x1c3, 8, self._brake_dat(200))))
+
+  def test_leaf_long_gas_pressed_blocks(self):
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertFalse(self._tx(self._accel_msg(2400)))
+    self.assertTrue(self._tx(self._accel_msg(self.T_INACTIVE, active=False)))
+
+
 if __name__ == "__main__":
   unittest.main()

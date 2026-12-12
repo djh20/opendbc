@@ -1,0 +1,337 @@
+"""
+Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Nissan Leaf longitudinal without extra hardware: put the stock ADAS unit into a
+KWP programming session so it stops transmitting, then emulate it from the comma.
+
+The ADAS unit is the node that sends the longitudinal requests on Chassis CAN 2
+(0x2B0 propulsion/regen, 0x1C3 friction brake). It also forwards two live car
+messages onto that bus (0x180 propulsion feedback, 0x239 cruise/pedals), sends
+the cruise state on V-CAN (0x30F) and keeps the ProPILOT HUD alive (0x2B1,
+0x4CC). All of that has to be produced here instead.
+
+This is sunnypilot-only and only used when alpha longitudinal is enabled.
+"""
+import numpy as np
+
+from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
+from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
+from opendbc.car.nissan.nissancan import nissan_checksum
+
+# ADAS diagnostic access (see tools/scripts/car/custom/nissan_leaf_adas_notes.md)
+ADAS_ECU_ADDR = 0x75D              # request id, response is 0x77D (+0x20)
+# Opening the session happens before the panda switches to car safety mode, while
+# the harness relay is still merged, so the request goes out on the car V-CAN.
+ADAS_SESSION_BUS = 0
+# Keeping the session alive happens with the relay intercepting: the ADAS unit is
+# then isolated on the ADAS side of the harness, which is panda bus 2.
+ADAS_TESTER_PRESENT_BUS = 2
+ADAS_SESSION_REQUEST = b"\x10\x85"  # KWP programming session: stops normal CAN TX
+ADAS_DEFAULT_REQUEST = b"\x10\x81"  # KWP default session: resumes normal CAN TX
+# KWP answers with a positive response (0x50) plus the session it accepted; accept
+# any positive response, the exact session byte is not consistent across ECUs.
+ADAS_POSITIVE_RESPONSE = b"\x50"
+ADAS_TESTER_PRESENT = bytes([0x02, 0x3e, 0x00]) + bytes(5)
+ADAS_TESTER_PRESENT_INTERVAL_S = 2.0
+
+# Leaving the programming session faults the car until it is restarted, so the
+# session is opened once at init and kept alive with tester present while onroad.
+#: None = not attempted, True = ADAS silenced, False = takeover failed
+adas_disabled: bool | None = None
+
+# The ADAS request frames live on Chassis CAN 2, the only bus both the ADAS and
+# the chassis control module are on.
+CHASSIS_BUS = 1
+# 0x180/0x239 are forwarded by the ADAS from V-CAN onto the chassis bus.
+V_CAN_BUS = 0
+
+# 0x2B0 T: higher = more deceleration. accel->T breakpoints are calibrated from
+# stock ICC logs of this car (wheel-speed acceleration vs T, 160 ms of drivetrain
+# lag removed). Alpha tuning, expected to move with the car.
+ACCEL_BP = [-0.70, -0.50, -0.20, -0.03, 0.10, 0.30, 0.81, 1.15, 1.45]
+T_BP = [2775, 2725, 2625, 2575, 2525, 2475, 2375, 2275, 2175]
+PROPILOT_ACCEL_MIN = ACCEL_BP[0]   # below this regen cannot do it alone -> friction brake
+ACCEL_MIN = -3.0
+ACCEL_MAX = ACCEL_BP[-1]
+PROPILOT_INACTIVE_T = 2595         # stock idle request
+PROPILOT_BRAKE_T = 3415            # stock "friction brake" marker
+
+BRAKE_PRESSURE_MAX = 659           # stock ceiling, 0.5-count units
+BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below PROPILOT_ACCEL_MIN
+STOP_PRESSURE_RAMP = 250.0         # counts/s while building the standstill hold
+STOP_V_EGO = 0.5                   # m/s, below which the standstill hold is built
+
+# 0x239/0x180 are re-emitted on the chassis bus at the rates the ADAS used.
+CRUISE_THROTTLE_DIV = 2            # every other 100 Hz frame -> 50 Hz
+PROPULSION_FEEDBACK_DIV = 1        # every frame -> 100 Hz
+CRUISE_STATE_DIV = 10              # -> 10 Hz
+HUD_DIV = 2                        # -> 50 Hz
+HUD_INFO_DIV = 50                  # -> 2 Hz
+
+
+def set_adas_disabled(state: bool | None) -> None:
+  global adas_disabled
+  adas_disabled = state
+
+
+def accel_to_t(accel: float) -> int:
+  return int(round(float(np.interp(accel, ACCEL_BP, T_BP))))
+
+
+def accel_to_brake_pressure(accel: float) -> int:
+  pressure = max(0.0, PROPILOT_ACCEL_MIN - accel) * BRAKE_PRESSURE_GAIN
+  return int(round(min(pressure, BRAKE_PRESSURE_MAX)))
+
+
+def create_tester_present() -> CanData:
+  return CanData(ADAS_ECU_ADDR, ADAS_TESTER_PRESENT, ADAS_TESTER_PRESENT_BUS)
+
+
+def create_accel_command(t: int, counter: int, active: bool, state: int) -> CanData:
+  """0x2B0 propulsion/regen request. `state` is the live ADAS state byte."""
+  t = max(0, min(int(t), 0xFFF))
+  inverse = (~t) & 0xFFF
+  # d7 carries a 2-bit field with its complement; the stock friction-brake marker
+  # always pairs T=3415 with 2, everything else varies freely. 0 is safe for our scale.
+  aux = 2 if t == PROPILOT_BRAKE_T else 0
+  dat = bytes([
+    inverse & 0xFF,
+    (((inverse >> 8) & 0xF) << 4) | (t & 0xF),
+    (t >> 4) & 0xFF,
+    state & 0xFF,
+    (0x40 if active else 0x00) | 0x1B,
+    0x00,
+    ((counter & 0xF) << 4) | 0x0E,
+    (aux << 2) | ((~aux) & 0x3),
+  ])
+  return CanData(0x2B0, dat, CHASSIS_BUS)
+
+
+def adas_state_byte(cruise_throttle_msg: dict) -> int:
+  """0x2B0 STATE is derived from the live car state the ADAS sees in 0x239.
+
+  Measured on stock data: STATE = 0x0C | (b4[6] << 7) | (b4[5] << 6) | (cruise available << 5).
+  b4[6] and b4[5] carry vehicle/brake state, CRUISE_THROTTLE.CRUISE_AVAILABLE is b2[1].
+  """
+  state = 0x0C
+  state |= int(bool(cruise_throttle_msg.get("unknown_b4_6", 0))) << 7
+  state |= int(bool(cruise_throttle_msg.get("USER_BRAKE_PRESSED", 0))) << 6
+  state |= int(bool(cruise_throttle_msg.get("CRUISE_AVAILABLE", 0))) << 5
+  return state
+
+
+def create_brake_command(pressure: int, counter: int, active: bool, brake_mode: bool) -> CanData:
+  """0x1C3 friction-brake request, pressure in 0.5-count units."""
+  pressure = max(0, min(int(pressure), 0x3FF))
+  dat = bytearray(8)
+  dat[0] = (pressure >> 4) & 0x3F
+  dat[1] = (pressure & 0xF) << 4
+  dat[4] = 0x64
+  dat[5] = (0x80 if active else 0) | (0x04 if brake_mode else 0) | (counter & 0x3)
+  dat[6] = 0xFF
+  dat[7] = (0x01 + 0xC3 + sum(dat[:7])) & 0xFF
+  return CanData(0x1C3, bytes(dat), CHASSIS_BUS)
+
+
+def create_cruise_state(packer, enabled: bool, standstill: bool, counter: int):
+  values = {
+    "CRUISE_ENABLED": int(enabled),
+    "CRUISE_STANDSTILL": int(standstill),
+    "COUNTER": counter % 16,
+  }
+  dat = packer.make_can_msg("CRUISE_STATE", V_CAN_BUS, values)[1]
+  values["CHECKSUM"] = nissan_checksum(dat[:2])
+  return packer.make_can_msg("CRUISE_STATE", V_CAN_BUS, values)
+
+
+def create_hud(packer, enabled: bool, available: bool, lat_active: bool, set_speed_kph: float,
+               hud_control, speed_mph: bool):
+  """ProPILOT HUD (0x2B1). Field values mirror the states observed on a stock ZE1."""
+  values = {}
+  if available:
+    # speed-set icon on, 3 distance bars, ProPILOT standby
+    values.update({"SPEED_SET_ICON": 1, "FOLLOW_DISTANCE": int(np.clip(hud_control.leadDistanceBars, 1, 3)),
+                   "unknown02": 3, "unknown28": 1})
+  else:
+    values.update({"SPEED_SET_ICON": 0, "FOLLOW_DISTANCE": 0, "unknown02": 1, "unknown28": 0})
+
+  if enabled:
+    values["unknown05"] = 2
+    values["unknown59"] = 12
+
+  if hud_control.leadVisible:
+    values["LEAD_CAR"] = 1
+
+  if lat_active:
+    values["LEFT_LANE_GREEN"] = int(hud_control.leftLaneVisible)
+    values["RIGHT_LANE_GREEN"] = int(hud_control.rightLaneVisible)
+  values["LARGE_STEERING_WHEEL_ICON"] = 2 if lat_active else 0
+
+  if enabled and set_speed_kph > 0:
+    display = set_speed_kph * (0.621371 if speed_mph else 1.0)
+    values["SET_SPEED"] = float(min(round(display), 253))
+  elif available:
+    values["SET_SPEED"] = 254.  # 0xFF raw: ProPILOT on, no set speed
+  else:
+    values["SET_SPEED"] = -1.  # 0x00 raw: ProPILOT off
+
+  # constant stock bytes: b2 = 0x54, b6 = 0x1e
+  values["unknown08"] = 0x15
+  values["unknown55"] = 0x1E
+
+  return packer.make_can_msg("PROPILOT_HUD", V_CAN_BUS, values)
+
+
+def create_hud_info(packer, steer_hud_alert: bool):
+  values = {"HANDS_ON_WHEEL_WARNING": int(steer_hud_alert), "unknown55": 1}
+  return packer.make_can_msg("PROPILOT_HUD_INFO_MSG", V_CAN_BUS, values)
+
+
+def create_cruise_throttle_msg(packer, cruise_throttle_msg: dict, counter: int):
+  """Forward 0x239 onto the chassis bus, re-stamping the ADAS's own 2-bit counter in b4.
+
+  Stock only relays the driver-brake bit of b4; the rest of the byte is the ADAS's
+  own counter, so bit 6 of the V-CAN frame must not be passed through.
+  """
+  values = dict(cruise_throttle_msg)
+  values["unknown_b4_6"] = 0
+  values["COUNTER"] = counter % 4
+  return packer.make_can_msg("CRUISE_THROTTLE", CHASSIS_BUS, values)
+
+
+def create_propulsion_feedback_msg(packer, propulsion_feedback_msg: dict):
+  """Forward 0x180 onto the chassis bus verbatim."""
+  return packer.make_can_msg("PROPULSION_FEEDBACK", CHASSIS_BUS, propulsion_feedback_msg)
+
+
+class LeafLongState:
+  """Emulated ACC/ProPILOT state: engagement and set speed from the wheel buttons.
+
+  Replaces everything the ADAS used to provide to openpilot through CRUISE_STATE
+  and the ProPILOT HUD once it is silenced.
+  """
+  LONG_PRESS_FRAMES = int(0.5 * 100)   # 100 Hz car state
+  MIN_SET_SPEED_KPH = 30.
+  MAX_SET_SPEED_KPH = 145.
+
+  def __init__(self):
+    self.enabled = False
+    self.available = False
+    self.v_cruise_kph = 0.
+    self.v_cruise_last_kph = 0.
+
+    self._propilot_on = False
+    self._raw_available_prev = False
+    self._button_prev = {}
+    self._button_frames = {}
+    self._pending_adjust = None
+
+  def _button(self, msg: dict, name: str) -> bool:
+    return bool(msg.get(f"{name}_BUTTON", 0))
+
+  def update(self, cruise_throttle_msg: dict, v_ego: float, brake_pressed: bool, force_cancel: bool) -> None:
+    buttons = {b: self._button(cruise_throttle_msg, b) for b in ("SET", "RES", "CANCEL", "PROPILOT")}
+
+    raw_available = bool(cruise_throttle_msg.get("CRUISE_AVAILABLE", 0))
+    if raw_available and not self._raw_available_prev:
+      # The car told us ProPILOT is on. Latch it so a VCM that stops reporting it
+      # while the ADAS is silenced cannot strand us without cruise available.
+      self._propilot_on = True
+    self._raw_available_prev = raw_available
+
+    if buttons["PROPILOT"] and not self._button_prev.get("PROPILOT", False):
+      self._propilot_on = not self._propilot_on
+      if not self._propilot_on:
+        self._cancel()
+
+    if buttons["CANCEL"] and not self._button_prev.get("CANCEL", False):
+      self._cancel()
+
+    if brake_pressed and self.enabled:
+      self._cancel()
+
+    if force_cancel and self.enabled:
+      self._cancel()
+
+    self.available = self._propilot_on or raw_available or self.enabled
+    if not self.available:
+      self._cancel()
+
+    v_ego_kph = v_ego * 3.6
+
+    for name, pressed in buttons.items():
+      prev = self._button_prev.get(name, False)
+      if pressed:
+        self._button_frames[name] = self._button_frames.get(name, 0) + 1
+        if not prev:
+          if name in ("SET", "RES"):
+            self._on_press(name, v_ego_kph)
+      else:
+        if prev and name in ("SET", "RES"):
+          self._on_release(name)
+        self._button_frames[name] = 0
+      self._button_prev[name] = pressed
+
+  def _on_press(self, name: str, v_ego_kph: float) -> None:
+    if not self.enabled:
+      if not self.available:
+        return
+      if name == "SET":
+        self.v_cruise_kph = float(np.clip(max(v_ego_kph, self.MIN_SET_SPEED_KPH),
+                                          self.MIN_SET_SPEED_KPH, self.MAX_SET_SPEED_KPH))
+      else:
+        if self.v_cruise_last_kph <= 0.:
+          return
+        self.v_cruise_kph = self.v_cruise_last_kph
+      self.enabled = True
+    else:
+      self._pending_adjust = name
+
+  def _on_release(self, name: str) -> None:
+    if self._pending_adjust is None:
+      return
+    if self._pending_adjust == name:
+      delta = 5 if self._button_frames.get(name, 0) >= self.LONG_PRESS_FRAMES else 1
+      delta *= 1 if name == "RES" else -1
+      self.v_cruise_kph = float(np.clip(self.v_cruise_kph + delta,
+                                        self.MIN_SET_SPEED_KPH, self.MAX_SET_SPEED_KPH))
+      self.v_cruise_last_kph = self.v_cruise_kph
+    self._pending_adjust = None
+
+  def _cancel(self) -> None:
+    if self.enabled:
+      self.v_cruise_last_kph = self.v_cruise_kph
+    self.enabled = False
+    self._pending_adjust = None
+
+
+def init_adas(can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
+  """Open the ADAS programming session. Returns True when the unit stopped sending."""
+  from opendbc.car.carlog import carlog
+
+  carlog.warning("Nissan Leaf: silencing ADAS unit for alpha longitudinal")
+  try:
+    query = IsoTpParallelQuery(can_send, can_recv, ADAS_SESSION_BUS, [ADAS_ECU_ADDR],
+                               [ADAS_SESSION_REQUEST], [ADAS_POSITIVE_RESPONSE], response_offset=0x20)
+    ok = bool(query.get_data(0.1))
+  except Exception:
+    carlog.exception("Nissan Leaf: ADAS session request failed")
+    ok = False
+
+  set_adas_disabled(ok)
+  if not ok:
+    carlog.error("Nissan Leaf: could not silence the ADAS unit, not enabling longitudinal")
+  return ok
+
+
+def deinit_adas(can_recv: CanRecvCallable, can_send: CanSendCallable) -> None:
+  """Best effort: hand the ADAS back its default session."""
+  try:
+    query = IsoTpParallelQuery(can_send, can_recv, ADAS_SESSION_BUS, [ADAS_ECU_ADDR],
+                               [ADAS_DEFAULT_REQUEST], [ADAS_POSITIVE_RESPONSE], response_offset=0x20)
+    query.get_data(0.1)
+  except Exception:
+    pass
+  set_adas_disabled(None)

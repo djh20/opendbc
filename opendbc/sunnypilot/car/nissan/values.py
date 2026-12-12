@@ -12,6 +12,7 @@ from opendbc.car import structs
 class NissanSafetyFlagsSP:
   DEFAULT = 0
   LEAF = 1
+  LEAF_LONG = 2
 
 
 ButtonType = structs.CarState.ButtonEvent.Type

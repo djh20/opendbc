@@ -5,6 +5,7 @@ from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.nissan.values import CAR, DBC, CarControllerParams
+from opendbc.sunnypilot.car.nissan import leaf_long
 from opendbc.sunnypilot.car.nissan.carstate_ext import CarStateExt
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -25,6 +26,13 @@ class CarState(CarStateBase, CarStateExt):
     self.shifter_values = can_define.dv["GEARBOX"]["GEAR_SHIFTER"]
 
     self.distance_button = 0
+
+    # Emulated ADAS (alpha longitudinal): the stock unit is silenced and this keeps
+    # the cruise state it used to provide. The controller writes back force_cancel.
+    self.leaf_long = leaf_long.LeafLongState()
+    self.leaf_long_force_cancel = False
+    self.hud_settings_msg = {}
+    self.propulsion_feedback_msg = {}
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -132,6 +140,11 @@ class CarState(CarStateBase, CarStateExt):
       self.lkas_hud_msg = copy.copy(cp_adas.vl["PROPILOT_HUD"])
       self.lkas_hud_info_msg = copy.copy(cp_adas.vl["PROPILOT_HUD_INFO_MSG"])
 
+    if self.CP.openpilotLongitudinalControl:
+      self.hud_settings_msg = copy.copy(cp.vl["HUD_SETTINGS"])
+      self.propulsion_feedback_msg = copy.copy(cp.vl["PROPULSION_FEEDBACK"])
+      self._update_leaf_long(ret)
+
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
     ret.buttonEvents = [
@@ -140,6 +153,29 @@ class CarState(CarStateBase, CarStateExt):
     ]
 
     return ret, ret_sp
+
+  def _update_leaf_long(self, ret: structs.CarState) -> None:
+    if leaf_long.adas_disabled is False:
+      # Could not silence the ADAS: it is still driving, so refuse to engage.
+      ret.accFaulted = True
+      return
+    if leaf_long.adas_disabled is None:
+      # init() has not run yet; the stock ADAS is still sending the cruise state.
+      return
+
+    # The ADAS unit is silenced, so the cruise state and set speed it used to send
+    # are produced here from the wheel buttons instead.
+    self.leaf_long.update(self.cruise_throttle_msg, ret.vEgo, ret.brakePressed, self.leaf_long_force_cancel)
+
+    ret.cruiseState.enabled = self.leaf_long.enabled
+    ret.cruiseState.available = self.leaf_long.available
+    if self.leaf_long.enabled:
+      ret.cruiseState.speed = self.leaf_long.v_cruise_kph * CV.KPH_TO_MS
+      ret.cruiseState.speedCluster = ret.cruiseState.speed
+    else:
+      ret.cruiseState.speed = 0.
+      ret.cruiseState.speedCluster = 0.
+    ret.invalidLkasSetting = False
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):

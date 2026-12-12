@@ -29,6 +29,11 @@ BO_ 569 CRUISE_THROTTLE: 8 XXX
  SG_ unsure5 : 47|8@0+ (1,0) [0|255] "" XXX
  SG_ unsure6 : 55|8@0+ (1,0) [0|255] "" XXX
  SG_ unsure7 : 63|8@0+ (1,0) [0|255] "" XXX
+ SG_ unknown_b4_2 : 34|1@0+ (1,0) [0|1] "" XXX
+ SG_ unknown_b4_3 : 35|1@0+ (1,0) [0|1] "" XXX
+ SG_ unknown_b4_4 : 36|1@0+ (1,0) [0|1] "" XXX
+ SG_ unknown_b4_6 : 38|1@0+ (1,0) [0|1] "" XXX
+ SG_ unknown_b4_7 : 39|1@0+ (1,0) [0|1] "" XXX
 
 BO_ 640 CANCEL_MSG: 8 XXX
   SG_ CANCEL_SEATBELT : 1|1@0+ (1,0) [0|1] "" XXX
@@ -58,5 +63,43 @@ BO_ 1549 DOORS_LIGHTS: 8 XXX
  SG_ DOOR_OPEN_FR : 4|1@0+ (1,0) [0|1] "" XXX
  SG_ DOOR_OPEN_RL : 5|1@0+ (1,0) [0|1] "" XXX
  SG_ DOOR_OPEN_RR : 6|1@0+ (1,0) [0|1] "" XXX
+
+BO_ 688 PROPULSION_REQUEST: 8 XXX
+ SG_ T_INV_LOW : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ T_INV_HIGH : 15|4@0+ (1,0) [0|15] "" XXX
+ SG_ T_LOW : 11|4@0+ (1,0) [0|15] "" XXX
+ SG_ T_HIGH : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ STATE : 31|8@0+ (1,0) [0|255] "" XXX
+ SG_ ENGAGED : 38|1@0+ (1,0) [0|1] "" XXX
+ SG_ SET_ME_0X1B : 36|5@0+ (1,0) [0|31] "" XXX
+ SG_ COUNTER : 55|4@0+ (1,0) [0|15] "" XXX
+ SG_ SET_ME_0XE : 51|4@0+ (1,0) [0|15] "" XXX
+ SG_ AUX : 59|2@0+ (1,0) [0|3] "" XXX
+ SG_ AUX_INV : 57|2@0+ (1,0) [0|3] "" XXX
+
+BO_ 384 PROPULSION_FEEDBACK: 8 XXX
+ SG_ D : 23|12@0- (1,0) [-2048|2047] "" XXX
+ SG_ B3_LOW : 27|4@0+ (1,0) [0|15] "" XXX
+ SG_ B4 : 39|8@0+ (1,0) [0|255] "" XXX
+ SG_ B5 : 47|8@0+ (1,0) [0|255] "" XXX
+ SG_ B6 : 55|8@0+ (1,0) [0|255] "" XXX
+
+CM_ BO_ 688 "Leaf ProPILOT propulsion/regen request (ADAS -> chassis control module, id 0x2B0). T = (T_HIGH << 4) | T_LOW, higher T = more deceleration. T_INV_LOW/T_INV_HIGH hold the inverse copy: (T_INV_HIGH << 8) | T_INV_LOW == (~T) & 0xFFF. Stock idle T = 2595, stock friction-brake marker T = 3415.";
+CM_ SG_ 688 T_HIGH "HIGH byte of the 12-bit deceleration request T; larger = more deceleration.";
+CM_ SG_ 688 T_LOW "Low nibble of T; T = (T_HIGH << 4) | T_LOW.";
+CM_ SG_ 688 T_INV_LOW "Inverse copy of T, low byte, should equal ~T & 0xFF.";
+CM_ SG_ 688 T_INV_HIGH "Inverse copy of T, high nibble, should equal (~T >> 8) & 0xF.";
+CM_ SG_ 688 STATE "ADAS state byte, low nibble always 0xC. Derived from live car state: 0x0C | (unknown_b4_6 << 7) | (USER_BRAKE_PRESSED << 6) | (CRUISE_AVAILABLE << 5) of the forwarded CRUISE_THROTTLE.";
+CM_ SG_ 688 ENGAGED "Set while the ADAS is actively requesting propulsion/regen.";
+CM_ SG_ 688 COUNTER "4-bit rolling counter in d6 bits 7:4; d6 low nibble is 0xE.";
+CM_ SG_ 688 AUX "d7 bits 3:2, a 2-bit field whose complement sits in AUX_INV (bits 1:0). The stock friction-brake marker (T=3415) always carries 2; otherwise 0-3 appear freely.";
+VAL_ 688 ENGAGED 0 "INACTIVE" 1 "ACTIVE" ;
+
+CM_ BO_ 384 "Propulsion feedback (id 0x180), sent by the car and forwarded by the ADAS onto the chassis bus. Signed 12-bit D follows the 0x2B0 request about 160 ms later: D ~= -0.796 * T + 2067.";
+CM_ SG_ 384 D "Signed 12-bit feedback value; follows PROPULSION_REQUEST T by about 160 ms.";
+CM_ SG_ 384 B3_LOW "d3 low nibble, forwarded unmodified.";
+CM_ SG_ 384 B4 "d4, forwarded unmodified.";
+CM_ SG_ 384 B5 "d5, forwarded unmodified.";
+CM_ SG_ 384 B6 "d6, forwarded unmodified.";
 
 VAL_ 1057 GEAR_SHIFTER 7 "B" 4 "D" 3 "N" 2 "R" 1 "P" ;

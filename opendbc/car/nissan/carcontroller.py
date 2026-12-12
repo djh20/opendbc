@@ -7,9 +7,11 @@ from opendbc.car.nissan import nissancan
 from opendbc.car.nissan.values import CAR, CarControllerParams
 from opendbc.car.common.filter_simple import FirstOrderFilter
 
+from opendbc.sunnypilot.car.nissan import leaf_long
 from opendbc.sunnypilot.car.nissan.icbm import IntelligentCruiseButtonManagementInterface
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
+LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterface):
@@ -24,12 +26,115 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     self.packer = CANPacker(dbc_names[Bus.pt])
 
+    # Emulated ADAS standstill hold: ramp the friction request up to its ceiling
+    # until the car latches its own hold, then let go like the stock unit does.
+    self.leaf_hold_latched = False
+    self.leaf_stopping = False
+    self.leaf_stop_pressure = 0.
+
+  def _update_leaf_long(self, CC, CS) -> list:
+    long_active = CC.longActive
+    actuators = CC.actuators
+    stopping = actuators.longControlState == LongCtrlState.stopping
+    v_ego = CS.out.vEgo
+
+    accel = float(np.clip(actuators.accel, leaf_long.ACCEL_MIN, leaf_long.ACCEL_MAX))
+    drive_pressure = leaf_long.accel_to_brake_pressure(accel) if accel < leaf_long.PROPILOT_ACCEL_MIN else 0
+    in_stop_phase = long_active and stopping and not self.leaf_hold_latched and v_ego < leaf_long.STOP_V_EGO
+
+    if not long_active:
+      self.leaf_hold_latched = False
+      self.leaf_stopping = False
+      self.leaf_stop_pressure = 0.
+      t = leaf_long.PROPILOT_INACTIVE_T
+      pressure = 0
+      brake_mode = False
+      active = False
+    elif self.leaf_hold_latched:
+      if not stopping:
+        self.leaf_hold_latched = False
+        self.leaf_stopping = False
+        self.leaf_stop_pressure = 0.
+      # while holding, the ADAS fully hands control to the car's own brake hold
+      t = leaf_long.PROPILOT_INACTIVE_T
+      pressure = 0
+      brake_mode = True
+      active = False
+    elif in_stop_phase:
+      # build the friction request up to the ceiling so the car latches its own
+      # standstill hold, starting from whatever we were already asking for
+      if not self.leaf_stopping:
+        self.leaf_stopping = True
+        self.leaf_stop_pressure = float(drive_pressure)
+      self.leaf_stop_pressure = min(self.leaf_stop_pressure + leaf_long.STOP_PRESSURE_RAMP * DT_CTRL,
+                                    float(leaf_long.BRAKE_PRESSURE_MAX))
+      t = leaf_long.PROPILOT_BRAKE_T
+      pressure = int(self.leaf_stop_pressure)
+      brake_mode = True
+      active = True
+      if pressure >= leaf_long.BRAKE_PRESSURE_MAX and abs(v_ego) < 0.1:
+        self.leaf_hold_latched = True
+    else:
+      self.leaf_stopping = False
+      self.leaf_stop_pressure = 0.
+      if accel < leaf_long.PROPILOT_ACCEL_MIN:
+        t = leaf_long.PROPILOT_BRAKE_T
+        pressure = drive_pressure
+        brake_mode = True
+      else:
+        t = leaf_long.accel_to_t(accel)
+        pressure = 0
+        brake_mode = False
+      active = True
+
+    state = leaf_long.adas_state_byte(CS.cruise_throttle_msg)
+    can_sends = [
+      leaf_long.create_accel_command(t, self.frame, active, state),
+      leaf_long.create_brake_command(pressure, self.frame, active and pressure > 0, brake_mode),
+    ]
+
+    if self.frame % leaf_long.CRUISE_STATE_DIV == 0:
+      counters = self.frame // leaf_long.CRUISE_STATE_DIV
+      can_sends.append(leaf_long.create_cruise_state(self.packer, CS.out.cruiseState.enabled, self.leaf_hold_latched, counters))
+
+    if self.frame % leaf_long.HUD_DIV == 0:
+      available = CS.out.cruiseState.available
+      speed_mph = bool(CS.hud_settings_msg.get("SPEED_MPH", 0))
+      set_speed_kph = CS.out.cruiseState.speed * 3.6
+      can_sends.append(leaf_long.create_hud(self.packer, CS.out.cruiseState.enabled, available, CC.latActive,
+                                            set_speed_kph, CC.hudControl, speed_mph))
+
+    if self.frame % leaf_long.HUD_INFO_DIV == 0:
+      steer_hud_alert = CC.hudControl.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw)
+      can_sends.append(leaf_long.create_hud_info(self.packer, steer_hud_alert))
+
+    # 0x180 and 0x239 are forwarded by the ADAS from V-CAN onto the chassis bus,
+    # so keep forwarding them live; freeze them and the chassis control module
+    # loses the car state it arbitrates with.
+    if self.frame % leaf_long.PROPULSION_FEEDBACK_DIV == 0 and CS.propulsion_feedback_msg:
+      can_sends.append(leaf_long.create_propulsion_feedback_msg(self.packer, CS.propulsion_feedback_msg))
+
+    if self.frame % leaf_long.CRUISE_THROTTLE_DIV == 0:
+      counter = self.frame // leaf_long.CRUISE_THROTTLE_DIV
+      can_sends.append(leaf_long.create_cruise_throttle_msg(self.packer, CS.cruise_throttle_msg, counter))
+
+    if self.frame % int(leaf_long.ADAS_TESTER_PRESENT_INTERVAL_S / DT_CTRL) == 0:
+      can_sends.append(leaf_long.create_tester_present())
+
+    return can_sends
+
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
     hud_control = CC.hudControl
     pcm_cancel_cmd = CC.cruiseControl.cancel
 
     can_sends = []
+
+    emulated_adas = self.CP.openpilotLongitudinalControl and leaf_long.adas_disabled is True
+    if self.CP.openpilotLongitudinalControl:
+      # The controller is the only place that knows openpilot gave up while the
+      # emulated cruise was still on; hand it back so CarState can cancel it.
+      CS.leaf_long_force_cancel = pcm_cancel_cmd
 
     ### STEER ###
     steer_hud_alert = 1 if hud_control.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw) else 0
@@ -61,14 +166,16 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.CP.carFingerprint == CAR.NISSAN_ALTIMA and pcm_cancel_cmd:
       can_sends.append(nissancan.create_acc_cancel_cmd(self.packer, self.car_fingerprint, CS.cruise_throttle_msg))
 
-    if self.CP.carFingerprint != CAR.NISSAN_ALTIMA and self.frame % 2 == 0:
+    if emulated_adas:
+      can_sends.extend(self._update_leaf_long(CC, CS))
+    elif self.CP.carFingerprint != CAR.NISSAN_ALTIMA and self.frame % 2 == 0:
       can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, pcm_cancel_cmd))
 
     can_sends.append(nissancan.create_steering_control(
       self.packer, self.apply_angle_last, self.frame, CC.latActive, lkas_max_torque))
 
     # Below are the HUD messages. We copy the stock message and modify
-    if self.CP.carFingerprint != CAR.NISSAN_ALTIMA:
+    if self.CP.carFingerprint != CAR.NISSAN_ALTIMA and not emulated_adas:
       if self.frame % 2 == 0:
         can_sends.append(nissancan.create_lkas_hud_msg(self.packer, CS.lkas_hud_msg, CC_SP.mads.enabled, hud_control.leftLaneVisible,
                                                        hud_control.rightLaneVisible, hud_control.leftLaneDepart, hud_control.rightLaneDepart))
@@ -80,6 +187,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last
+    if self.CP.openpilotLongitudinalControl:
+      new_actuators.accel = float(np.clip(actuators.accel, leaf_long.ACCEL_MIN, leaf_long.ACCEL_MAX))
 
     self.frame += 1
     return new_actuators, can_sends

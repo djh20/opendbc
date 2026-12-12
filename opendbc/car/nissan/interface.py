@@ -3,6 +3,7 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.nissan.carcontroller import CarController
 from opendbc.car.nissan.carstate import CarState
 from opendbc.car.nissan.values import CAR, NissanSafetyFlags
+from opendbc.sunnypilot.car.nissan import leaf_long
 from opendbc.sunnypilot.car.nissan.values import NissanSafetyFlagsSP
 
 class CarInterface(CarInterfaceBase):
@@ -10,6 +11,12 @@ class CarInterface(CarInterfaceBase):
   CarController = CarController
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.brake, structs.CarState.GearShifter.low)
+
+  @staticmethod
+  def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
+    if CP.openpilotLongitudinalControl:
+      return leaf_long.ACCEL_MIN, leaf_long.ACCEL_MAX
+    return CarInterfaceBase.get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed)
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
@@ -25,6 +32,17 @@ class CarInterface(CarInterfaceBase):
     ret.steerControlType = structs.CarParams.SteerControlType.angle
     ret.radarUnavailable = True
 
+    # Leaf alpha longitudinal: silence the ADAS unit and emulate its ACC/ProPILOT.
+    # The stock system cannot drive the car any more once it is silenced, so this
+    # is offered as an alpha feature only.
+    ret.alphaLongitudinalAvailable = candidate in (CAR.NISSAN_LEAF, CAR.NISSAN_LEAF_IC)
+    ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
+    # pcmCruise stays True: CarState emulates the cruise state openpilot used to
+    # read from the ADAS, so engagement still comes from the wheel buttons.
+    if ret.openpilotLongitudinalControl:
+      ret.stopAccel = -2.0
+      ret.longitudinalActuatorDelay = 0.3
+
     if candidate == CAR.NISSAN_ALTIMA:
       # Altima has EPS on C-CAN unlike the others that have it on V-CAN
       ret.safetyConfigs[0].safetyParam |= NissanSafetyFlags.ALT_EPS_BUS.value
@@ -36,7 +54,22 @@ class CarInterface(CarInterfaceBase):
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
     if candidate in (CAR.NISSAN_LEAF, CAR.NISSAN_LEAF_IC):
       ret.safetyParam |= NissanSafetyFlagsSP.LEAF
+      if stock_cp.openpilotLongitudinalControl:
+        ret.safetyParam |= NissanSafetyFlagsSP.LEAF_LONG
 
     ret.intelligentCruiseButtonManagementAvailable = candidate != CAR.NISSAN_ALTIMA
 
     return ret
+
+  @staticmethod
+  def init(CP, CP_SP, can_recv, can_send):
+    if CP.openpilotLongitudinalControl:
+      # The ADAS unit has to be taken over before the panda switches to car safety
+      # mode, and must stay in its programming session for the whole drive: leaving
+      # it faults the car until it is restarted.
+      leaf_long.init_adas(can_recv, can_send)
+
+  @staticmethod
+  def deinit(CP, can_recv, can_send):
+    if CP.openpilotLongitudinalControl:
+      leaf_long.deinit_adas(can_recv, can_send)

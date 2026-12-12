@@ -92,6 +92,14 @@ static void nissan_rx_hook(const CANPacket_t *msg) {
   }
 }
 
+// Leaf alpha longitudinal: the ADAS unit is silenced and openpilot emulates its
+// propulsion/regen (0x2B0) and friction-brake (0x1C3) requests on Chassis CAN 2.
+#define NISSAN_LEAF_CHASSIS_BUS 1U
+#define NISSAN_LEAF_T_MIN 2100        // most acceleration openpilot may request
+#define NISSAN_LEAF_T_MAX 3415        // stock friction-brake marker, most deceleration
+#define NISSAN_LEAF_T_INACTIVE 2595   // stock idle request
+#define NISSAN_LEAF_MAX_BRAKE 659     // 0x1C3 pressure ceiling (0.5-count units)
+
 static bool nissan_tx_hook(const CANPacket_t *msg) {
   bool tx = true;
   bool violation = false;
@@ -111,6 +119,58 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
     const uint8_t NISSAN_MAX_LKAS_TORQUE = 100U;  // 0.01 Nm/LSB
     if (msg->data[4] > NISSAN_MAX_LKAS_TORQUE) {
       violation = true;
+    }
+  }
+
+  if (safety_setup.nissan_leaf_long && (msg->bus == NISSAN_LEAF_CHASSIS_BUS)) {
+    const bool long_allowed = get_longitudinal_allowed();
+
+    // Signal: T = PROPULSION_REQUEST.T, higher = more deceleration. The request
+    // must always carry a valid inverse copy and stay inside the stock range.
+    if (msg->addr == 0x2b0U) {
+      int command = (msg->data[2] << 4) | (msg->data[1] & 0x0FU);
+      int inverse = ((msg->data[1] >> 4) << 8) | msg->data[0];
+      bool engaged = GET_BIT(msg, 38U);
+
+      if (command < NISSAN_LEAF_T_MIN || command > NISSAN_LEAF_T_MAX) {
+        violation = true;
+      }
+      if ((inverse ^ command) != 0xFFFU) {
+        violation = true;
+      }
+      // not engaged or driver on the gas -> only the neutral request may go out
+      if ((!engaged || !long_allowed) && (command != NISSAN_LEAF_T_INACTIVE)) {
+        violation = true;
+      }
+    }
+
+    // Signal: PROPILOT_BRAKE.BRAKE_PRESSURE, friction-brake request
+    if (msg->addr == 0x1c3U) {
+      int pressure = ((msg->data[0] & 0x3FU) << 4) | (msg->data[1] >> 4);
+      bool active = GET_BIT(msg, 47U);
+
+      int checksum = 0x01 + 0xC3;
+      for (int i = 0; i < 7; i++) {
+        checksum += msg->data[i];
+      }
+      if ((checksum & 0xFF) != msg->data[7]) {
+        violation = true;
+      }
+      if (pressure > NISSAN_LEAF_MAX_BRAKE) {
+        violation = true;
+      }
+      // bits 7:6 of d0 are unused by the stock encoder
+      if ((msg->data[0] >> 6) != 0U) {
+        violation = true;
+      }
+      // not active -> no pressure may be requested
+      if (!active && (pressure != 0)) {
+        violation = true;
+      }
+      // never request friction braking while openpilot may not actuate
+      if (!long_allowed && (active || (pressure != 0))) {
+        violation = true;
+      }
     }
   }
 
@@ -158,16 +218,49 @@ static safety_config nissan_init(uint16_t param) {
     NISSAN_COMMON_RX_CHECKS
   };
 
+  // Leaf alpha longitudinal: the ADAS unit is silenced, so CRUISE_STATE no longer
+  // comes from the car. openpilot emulates it (and the whole ACC), so the cruise
+  // state is no longer a receiving-side requirement; controls_allowed comes from
+  // the panda heartbeat instead of the stock ACC state.
+  static const RxCheck nissan_leaf_long_rx_checks[] = {
+    {.msg = {{0x185, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEER_TORQUE_SENSOR */
+    {.msg = {{0x285, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
+             {0x285, 1, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }}}, /* WHEEL_SPEEDS_REAR */
+    {.msg = {{0x15c, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
+             {0x15c, 1, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
+             {0x239, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}}}, /* GAS_PEDAL */
+    {.msg = {{0x454, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
+             {0x454, 1, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
+             {0x1cc, 0, 4, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}}}, /* DOORS_LIGHTS / BRAKE */
+  };
+
+  static const CanMsg NISSAN_LEAF_LONG_TX_MSGS[] = {
+    {0x169, 0, 8, .check_relay = true},   // LKAS
+    {0x2b1, 0, 8, .check_relay = true},   // PROPILOT_HUD
+    {0x4cc, 0, 8, .check_relay = true},   // PROPILOT_HUD_INFO_MSG
+    {0x30f, 0, 3, .check_relay = true},   // CRUISE_STATE (emulated ADAS)
+    {0x75d, 2, 8, .check_relay = false},  // ADAS tester present (KWP, ADAS side of the harness)
+    {0x180, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // PROPULSION_FEEDBACK forward
+    {0x239, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // CRUISE_THROTTLE forward
+    {0x2b0, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // PROPULSION_REQUEST
+    {0x1c3, NISSAN_LEAF_CHASSIS_BUS, 8, .check_relay = true},   // PROPILOT_BRAKE
+  };
+
   // EPS Location. false = V-CAN, true = C-CAN
   const uint16_t NISSAN_PARAM_ALT_EPS_BUS = 1;
 
   const uint16_t NISSAN_PARAM_SP_LEAF = 1;
+  const uint16_t NISSAN_PARAM_SP_LEAF_LONG = 2;
 
   safety_setup.nissan_alt_eps = GET_FLAG(param, NISSAN_PARAM_ALT_EPS_BUS);
   const bool nissan_leaf = GET_FLAG(safety_setup.current_safety_param_sp, NISSAN_PARAM_SP_LEAF);
+  safety_setup.nissan_leaf_long = GET_FLAG(safety_setup.current_safety_param_sp, NISSAN_PARAM_SP_LEAF_LONG);
 
   safety_config ret;
-  if (nissan_leaf) {
+  if (nissan_leaf && safety_setup.nissan_leaf_long) {
+    SET_TX_MSGS(NISSAN_LEAF_LONG_TX_MSGS, ret);
+    SET_RX_CHECKS(nissan_leaf_long_rx_checks, ret);
+  } else if (nissan_leaf) {
     SET_TX_MSGS(NISSAN_TX_MSGS_LEAF, ret);
     SET_RX_CHECKS(nissan_leaf_rx_checks, ret);
   } else if (safety_setup.nissan_alt_eps) {
