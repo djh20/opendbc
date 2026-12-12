@@ -1,3 +1,5 @@
+import time
+
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
@@ -32,7 +34,69 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_stopping = False
     self.leaf_stop_pressure = 0.
 
+    # When the ADAS takeover (silencing) was started; None until the first onroad cycle.
+    self.leaf_takeover_start: float | None = None
+
   def _update_leaf_long(self, CC, CS) -> list:
+    can_sends = []
+    now = time.monotonic()
+    if self.leaf_takeover_start is None:
+      self.leaf_takeover_start = now
+
+    emulating = leaf_long.adas_disabled is True
+    takeover = leaf_long.adas_disabled is None
+
+    # The car latches an ACC-inhibit flag on its V-CAN if the ADAS' messages go quiet
+    # for ~0.25 s, and only then stops acting on 0x2B0/0x1C3. Emulate the ADAS' own
+    # V-CAN traffic from the very first onroad cycle: the harness relay opens shortly
+    # after ControlsReady, after which the car only sees what we put on bus 0 (the real
+    # ADAS is isolated on bus 2), and the takeover below must never leave a gap.
+    if self.frame % leaf_long.V_CAN_100HZ_DIV == 0:
+      can_sends.append(leaf_long.create_adas_108(self.frame // leaf_long.V_CAN_100HZ_DIV))
+    if self.frame % leaf_long.V_CAN_50HZ_DIV == 0:
+      half = self.frame // leaf_long.V_CAN_50HZ_DIV
+      can_sends.append(leaf_long.create_adas_27a(half, CS.out.vEgo, CS.out.brakePressed))
+      can_sends.append(leaf_long.create_adas_3d0(half))
+    if self.frame % leaf_long.V_CAN_10HZ_DIV == 0:
+      tenth = self.frame // leaf_long.V_CAN_10HZ_DIV
+      can_sends.append(leaf_long.create_adas_4cb())
+      can_sends.append(leaf_long.create_adas_4ed(tenth))
+      can_sends.append(leaf_long.create_adas_53e())
+
+    if self.frame % leaf_long.CRUISE_STATE_DIV == 0:
+      counters = self.frame // leaf_long.CRUISE_STATE_DIV
+      enabled = emulating and CS.out.cruiseState.enabled
+      can_sends.append(leaf_long.create_cruise_state(self.packer, enabled, emulating and self.leaf_hold_latched, counters))
+
+    if self.frame % leaf_long.HUD_DIV == 0:
+      available = CS.out.cruiseState.available
+      speed_mph = bool(CS.hud_settings_msg.get("SPEED_MPH", 0))
+      set_speed_kph = CS.out.cruiseState.speed * 3.6
+      can_sends.append(leaf_long.create_hud(self.packer, emulating and CS.out.cruiseState.enabled, available, CC.latActive,
+                                            set_speed_kph, CC.hudControl, speed_mph))
+
+    if self.frame % leaf_long.HUD_INFO_DIV == 0:
+      steer_hud_alert = CC.hudControl.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw)
+      can_sends.append(leaf_long.create_hud_info(self.packer, steer_hud_alert))
+
+    if takeover:
+      # Only silence the ADAS once the harness relay has switched to car safety mode,
+      # so its silence is on the isolated ADAS-side bus. Retry until CarState confirms
+      # it went quiet.
+      if now - self.leaf_takeover_start >= leaf_long.TAKEOVER_WARMUP_S:
+        leaf_long.set_takeover_started()
+        if self.frame % int(leaf_long.ADAS_SESSION_RETRY_INTERVAL_S / DT_CTRL) == 0:
+          can_sends.append(leaf_long.create_session_request())
+    elif emulating:
+      can_sends.extend(self._leaf_long_chassis(CC, CS))
+
+    if self.frame % int(leaf_long.ADAS_TESTER_PRESENT_INTERVAL_S / DT_CTRL) == 0:
+      can_sends.append(leaf_long.create_tester_present())
+
+    return can_sends
+
+  def _leaf_long_chassis(self, CC, CS) -> list:
+    """Chassis-side long control + forwards, only once the ADAS is silenced."""
     long_active = CC.longActive
     actuators = CC.actuators
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -104,34 +168,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.frame % leaf_long.ADAS_CAMERA_DIV == 0:
       can_sends.extend(leaf_long.create_adas_camera_msgs(self.frame // leaf_long.ADAS_CAMERA_DIV))
 
-    # the rest of the ADAS' own transmissions, at their stock rates
-    if self.frame % leaf_long.V_CAN_100HZ_DIV == 0:
-      can_sends.append(leaf_long.create_adas_108(self.frame // leaf_long.V_CAN_100HZ_DIV))
-    if self.frame % leaf_long.V_CAN_50HZ_DIV == 0:
-      half = self.frame // leaf_long.V_CAN_50HZ_DIV
-      can_sends.append(leaf_long.create_adas_27a(half, CS.out.vEgo, CS.out.brakePressed))
-      can_sends.append(leaf_long.create_adas_3d0(half))
-    if self.frame % leaf_long.V_CAN_10HZ_DIV == 0:
-      tenth = self.frame // leaf_long.V_CAN_10HZ_DIV
-      can_sends.append(leaf_long.create_adas_4cb())
-      can_sends.append(leaf_long.create_adas_4ed(tenth))
-      can_sends.append(leaf_long.create_adas_53e())
-
-    if self.frame % leaf_long.CRUISE_STATE_DIV == 0:
-      counters = self.frame // leaf_long.CRUISE_STATE_DIV
-      can_sends.append(leaf_long.create_cruise_state(self.packer, CS.out.cruiseState.enabled, self.leaf_hold_latched, counters))
-
-    if self.frame % leaf_long.HUD_DIV == 0:
-      available = CS.out.cruiseState.available
-      speed_mph = bool(CS.hud_settings_msg.get("SPEED_MPH", 0))
-      set_speed_kph = CS.out.cruiseState.speed * 3.6
-      can_sends.append(leaf_long.create_hud(self.packer, CS.out.cruiseState.enabled, available, CC.latActive,
-                                            set_speed_kph, CC.hudControl, speed_mph))
-
-    if self.frame % leaf_long.HUD_INFO_DIV == 0:
-      steer_hud_alert = CC.hudControl.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw)
-      can_sends.append(leaf_long.create_hud_info(self.packer, steer_hud_alert))
-
     # 0x180 and 0x239 are forwarded by the ADAS from V-CAN onto the chassis bus,
     # so keep forwarding them live; freeze them and the chassis control module
     # loses the car state it arbitrates with.
@@ -142,9 +178,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       counter = self.frame // leaf_long.CRUISE_THROTTLE_DIV
       can_sends.append(leaf_long.create_cruise_throttle_msg(self.packer, CS.cruise_throttle_msg, counter))
 
-    if self.frame % int(leaf_long.ADAS_TESTER_PRESENT_INTERVAL_S / DT_CTRL) == 0:
-      can_sends.append(leaf_long.create_tester_present())
-
     return can_sends
 
   def update(self, CC, CC_SP, CS, now_nanos):
@@ -154,7 +187,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     can_sends = []
 
-    emulated_adas = self.CP.openpilotLongitudinalControl and leaf_long.adas_disabled is True
+    leaf_long_active = self.CP.openpilotLongitudinalControl
     if self.CP.openpilotLongitudinalControl:
       # The controller is the only place that knows openpilot gave up while the
       # emulated cruise was still on; hand it back so CarState can cancel it.
@@ -190,7 +223,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.CP.carFingerprint == CAR.NISSAN_ALTIMA and pcm_cancel_cmd:
       can_sends.append(nissancan.create_acc_cancel_cmd(self.packer, self.car_fingerprint, CS.cruise_throttle_msg))
 
-    if emulated_adas:
+    if leaf_long_active:
       can_sends.extend(self._update_leaf_long(CC, CS))
     elif self.CP.carFingerprint != CAR.NISSAN_ALTIMA and self.frame % 2 == 0:
       can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, pcm_cancel_cmd))
@@ -199,7 +232,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       self.packer, self.apply_angle_last, self.frame, CC.latActive, lkas_max_torque))
 
     # Below are the HUD messages. We copy the stock message and modify
-    if self.CP.carFingerprint != CAR.NISSAN_ALTIMA and not emulated_adas:
+    if self.CP.carFingerprint != CAR.NISSAN_ALTIMA and not leaf_long_active:
       if self.frame % 2 == 0:
         can_sends.append(nissancan.create_lkas_hud_msg(self.packer, CS.lkas_hud_msg, CC_SP.mads.enabled, hud_control.leftLaneVisible,
                                                        hud_control.rightLaneVisible, hud_control.leftLaneDepart, hud_control.rightLaneDepart))

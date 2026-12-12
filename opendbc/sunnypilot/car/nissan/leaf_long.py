@@ -47,11 +47,30 @@ ADAS_SILENCE_WINDOW_S = 0.3
 # closed, our own 0x30F is received back on that segment, and the relay only opens a
 # few ms after ControlsReady, i.e. right around our first frame.
 ADAS_RESUME_CONFIRM_S = 0.5
+# CRUISE_STATE is only 10 Hz, so a single update without it is not "silence". Consider
+# the ADAS alive while a frame has arrived within this window.
+ADAS_ALIVE_TIMEOUT_S = 0.3
+
+# Takeover timing. The car latches an ACC inhibit (0x239 byte 4 bit 7) when the
+# ADAS' V-CAN messages go quiet for ~0.25 s, and that latch survives the rest of the
+# drive, so the takeover must never create such a gap. Until the harness relay has
+# switched to car safety mode (a moment after ControlsReady) the panda is still a
+# passive elm327 tap that drops every non-0x6xx/0x7xx transmit, so silencing the
+# ADAS then leaves the car staring at silence. Instead we emulate the ADAS' V-CAN
+# traffic from the first onroad cycle and only silence the unit after this warm-up,
+# at which point it sits on the isolated ADAS-side bus and its silence never reaches
+# the car.
+TAKEOVER_WARMUP_S = 0.5
+TAKEOVER_TIMEOUT_S = 8.0
+ADAS_SESSION_RETRY_INTERVAL_S = 0.2
 
 # Leaving the programming session faults the car until it is restarted, so the
-# session is opened once at init and kept alive with tester present while onroad.
-#: None = not attempted, True = ADAS silenced, False = takeover failed
+# session is opened once and kept alive with tester present while onroad.
+#: None = not attempted / in progress, True = ADAS silenced, False = takeover failed
 adas_disabled: bool | None = None
+#: Set by the controller once it has started requesting the programming session, so
+#: CarState knows ADAS silence from then on means the takeover actually worked.
+takeover_started: bool = False
 
 # The ADAS request frames live on Chassis CAN 2, the only bus both the ADAS and
 # the chassis control module are on.
@@ -121,8 +140,15 @@ ADAS_53E_STATUS = 0x90                  # 0xD0 = camera faulted/unavailable
 
 
 def set_adas_disabled(state: bool | None) -> None:
-  global adas_disabled
+  global adas_disabled, takeover_started
   adas_disabled = state
+  if state is None:
+    takeover_started = False
+
+
+def set_takeover_started() -> None:
+  global takeover_started
+  takeover_started = True
 
 
 def accel_to_t(accel: float) -> int:
@@ -189,6 +215,13 @@ def create_adas_53e() -> CanData:
 
 def create_tester_present() -> CanData:
   return CanData(ADAS_ECU_ADDR, ADAS_TESTER_PRESENT, ADAS_TESTER_PRESENT_BUS)
+
+
+def create_session_request() -> CanData:
+  """Open the ADAS programming session. Sent on the ADAS-side bus once the harness
+  relay has switched to car safety mode, i.e. after TAKEOVER_WARMUP_S."""
+  dat = bytes([len(ADAS_SESSION_REQUEST)]) + ADAS_SESSION_REQUEST
+  return CanData(ADAS_ECU_ADDR, dat.ljust(8, b"\x00"), ADAS_TESTER_PRESENT_BUS)
 
 
 def create_accel_command(t: int, counter: int, active: bool, state: int) -> CanData:
@@ -310,11 +343,13 @@ def create_hud_info(packer, steer_hud_alert: bool):
 def create_cruise_throttle_msg(packer, cruise_throttle_msg: dict, counter: int):
   """Forward 0x239 onto the chassis bus, re-stamping the ADAS's own 2-bit counter in b4.
 
-  Stock only relays the driver-brake bit of b4; the rest of the byte is the ADAS's
-  own counter, so bit 6 of the V-CAN frame must not be passed through.
+  Stock only relays the driver-brake bit of b4; every other bit is replaced by the
+  ADAS' own counter. In particular the car's bit 7 must not be passed through: it is
+  the ACC-inhibit flag the car sets when the ADAS goes quiet.
   """
   values = dict(cruise_throttle_msg)
-  values["unknown_b4_6"] = 0
+  for sig in ("unknown_b4_2", "unknown_b4_3", "unknown_b4_4", "unknown_b4_6", "unknown_b4_7"):
+    values[sig] = 0
   values["COUNTER"] = counter % 4
   return packer.make_can_msg("CRUISE_THROTTLE", CHASSIS_BUS, values)
 

@@ -167,6 +167,35 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertEqual(brake[7], (0x01 + 0xC3 + sum(brake[:7])) & 0xFF)
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
 
+  def test_cruise_throttle_forward_strips_car_state_bits(self):
+    # 0x239 b4 on the chassis bus keeps only the driver-brake bit + the ADAS counter.
+    # The car's ACC-inhibit bit (b4 bit 7) must never be forwarded onto the CCM bus.
+    cruise_throttle = {
+      "USER_BRAKE_PRESSED": 1,
+      "unknown_b4_2": 1, "unknown_b4_3": 1, "unknown_b4_4": 1,
+      "unknown_b4_6": 1, "unknown_b4_7": 1,
+    }
+    msg = leaf_long.create_cruise_throttle_msg(self.packer, cruise_throttle, counter=2)
+    self.assertEqual(msg[1][4], (1 << 5) | 2)
+
+  def test_session_request_is_opened_on_the_adas_bus(self):
+    msg = leaf_long.create_session_request()
+    self.assertEqual((msg.address, msg.src), (leaf_long.ADAS_ECU_ADDR, leaf_long.ADAS_TESTER_PRESENT_BUS))
+    self.assertEqual(bytes(msg.dat), bytes([0x02, 0x10, 0x85, 0, 0, 0, 0, 0]))
+
+  def test_takeover_emulates_v_can_before_silencing_the_adas(self):
+    # During the takeover the ADAS' V-CAN traffic must be emulated so the car never
+    # sees it go quiet (it latches an ACC inhibit if it does), but the chassis long
+    # frames must wait until the ADAS is actually silenced.
+    leaf_long.set_adas_disabled(None)
+    self.CI = _make_interface()
+    can_sends = self._step()
+    addrs = {m[0] for m in can_sends}
+    self.assertIn(0x108, addrs)
+    self.assertIn(0x30F, addrs)
+    self.assertNotIn(0x2B0, addrs)
+    self.assertNotIn(0x1C3, addrs)
+
   def test_adas_status_follows_cruise_state(self):
     def status():
       cc = structs.CarControl()

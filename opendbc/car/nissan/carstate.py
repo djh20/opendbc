@@ -34,6 +34,8 @@ class CarState(CarStateBase, CarStateExt):
     self.leaf_long = leaf_long.LeafLongState()
     self.leaf_long_force_cancel = False
     self.adas_seen_since: float | None = None
+    self.adas_last_seen: float | None = None
+    self.takeover_requested_since: float | None = None
     self.hud_settings_msg = {}
     self.propulsion_feedback_msg = {}
 
@@ -151,8 +153,12 @@ class CarState(CarStateBase, CarStateExt):
     if self.CP.openpilotLongitudinalControl:
       self.hud_settings_msg = copy.copy(cp.vl["HUD_SETTINGS"])
       self.propulsion_feedback_msg = copy.copy(cp.vl["PROPULSION_FEEDBACK"])
-      # any signal value in this batch means the ADAS is transmitting CRUISE_STATE again
-      adas_transmitting = any(len(vals) for vals in cp_adas.vl_all.get("CRUISE_STATE", {}).values())
+      # CRUISE_STATE arrives at 10 Hz, so "seen this update" flickers. Track the last
+      # time a frame actually arrived and treat the unit as alive within a short window.
+      if any(len(vals) for vals in cp_adas.vl_all.get("CRUISE_STATE", {}).values()):
+        self.adas_last_seen = time.monotonic()
+      adas_transmitting = (self.adas_last_seen is not None and
+                           time.monotonic() - self.adas_last_seen <= leaf_long.ADAS_ALIVE_TIMEOUT_S)
       self._update_leaf_long(ret, adas_transmitting)
 
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
@@ -165,18 +171,48 @@ class CarState(CarStateBase, CarStateExt):
     return ret, ret_sp
 
   def _update_leaf_long(self, ret: structs.CarState, adas_transmitting: bool) -> None:
+    now = time.monotonic()
+
     if leaf_long.adas_disabled is False:
       # Could not silence the ADAS: it is still driving, so refuse to engage.
       ret.accFaulted = True
       return
+
     if leaf_long.adas_disabled is None:
-      # init() has not run yet; the stock ADAS is still sending the cruise state.
+      # Takeover in progress: the controller emulates the ADAS' V-CAN traffic and
+      # requests the programming session. Do not engage longitudinal until the unit
+      # is confirmed silent; keep the cruise state openpilot sees as not engaged.
+      ret.cruiseState.enabled = False
+      ret.cruiseState.speed = 0.
+      ret.cruiseState.speedCluster = 0.
+      ret.invalidLkasSetting = False
+      if not leaf_long.takeover_started:
+        # The controller has not started silencing the ADAS yet.
+        self.adas_seen_since = None
+        self.takeover_requested_since = None
+        return
+      if adas_transmitting:
+        self.adas_seen_since = None
+        if self.takeover_requested_since is None:
+          self.takeover_requested_since = now
+        elif now - self.takeover_requested_since > leaf_long.TAKEOVER_TIMEOUT_S:
+          carlog.error("Nissan Leaf: ADAS did not go silent, not enabling longitudinal")
+          leaf_long.set_adas_disabled(False)
+          ret.accFaulted = True
+        return
+      # The ADAS has stopped transmitting: silence from now on means the takeover
+      # worked, but a single quiet update is not enough (segment boundaries exist).
+      if self.adas_seen_since is None:
+        self.adas_seen_since = now
+      elif now - self.adas_seen_since > leaf_long.ADAS_RESUME_CONFIRM_S:
+        carlog.warning("Nissan Leaf: ADAS silenced, enabling alpha longitudinal")
+        leaf_long.set_adas_disabled(True)
       return
 
     if adas_transmitting:
       if self.adas_seen_since is None:
-        self.adas_seen_since = time.monotonic()
-      elif time.monotonic() - self.adas_seen_since > leaf_long.ADAS_RESUME_CONFIRM_S:
+        self.adas_seen_since = now
+      elif now - self.adas_seen_since > leaf_long.ADAS_RESUME_CONFIRM_S:
         # The programming session dropped and the unit is driving again. Hand control
         # back: emulating on top of it would put two ECUs on the same id.
         carlog.error("Nissan Leaf: ADAS unit is transmitting again, giving longitudinal back to it")

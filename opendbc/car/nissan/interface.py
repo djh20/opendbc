@@ -75,11 +75,11 @@ class CarInterface(CarInterfaceBase):
 
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send):
-    if CP.openpilotLongitudinalControl:
-      # The ADAS unit has to be taken over before the panda switches to car safety
-      # mode, and must stay in its programming session for the whole drive: leaving
-      # it faults the car until it is restarted.
-      leaf_long.init_adas(can_recv, can_send)
+    # The ADAS takeover (silencing) is driven from the controller, not here: it must
+    # happen only once the harness relay has switched to car safety mode, and the
+    # ADAS' V-CAN traffic must be emulated from the same moment so the car never sees
+    # it go quiet (it latches an ACC inhibit if it does). See leaf_long / carcontroller.
+    pass
 
   @staticmethod
   def deinit(CP, can_recv, can_send):
