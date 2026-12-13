@@ -427,6 +427,29 @@ class TestNissanLeafLong(unittest.TestCase):
     for addr in (0x21e, 0x2ca, 0x2cb, 0x2cc, 0x2ec, 0x2ee):   # 12.5 Hz
       self.assertEqual(seen[addr], frames // leaf_long.ADAS_CAMERA_DIV, hex(addr))
 
+  def test_low_speed_braking_uses_friction(self):
+    # Regen fades out at walking pace, so a braking request there has to be answered with
+    # real friction pressure. In drive 10 a -0.8 m/s^2 request at 4.7 kph went out as 29
+    # counts, which was not enough to stop the car and it crept.
+    self.assertLess(leaf_long.accel_to_brake_pressure(-0.8, 11.0), 60)    # ~40 kph: regen
+    self.assertGreater(leaf_long.accel_to_brake_pressure(-0.8, 1.3), 150)  # ~5 kph: friction
+    self.assertEqual(leaf_long.regen_accel_limit(0.0), 0.0)
+    self.assertAlmostEqual(leaf_long.regen_accel_limit(20.0), leaf_long.PROPILOT_ACCEL_MIN)
+
+    self._step()
+    self._press()
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.longActive = True
+    cc.actuators.accel = -0.8
+    cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
+
+    self.v_ego = 1.3  # ~4.7 kph
+    sent = {m[0]: m[1] for m in self._step(cc) if m[2] == leaf_long.CHASSIS_BUS}
+    self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
+    self.assertGreater(((sent[0x1c3][0] & 0x3F) << 4) | (sent[0x1c3][1] >> 4), 150)
+
   def test_friction_brake_and_standstill_hold(self):
     self._step()
     self._press()  # engage: active long requests require the emulated cruise state on

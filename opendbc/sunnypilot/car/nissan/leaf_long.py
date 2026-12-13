@@ -95,9 +95,15 @@ AUX_BRAKE = 2
 PROPILOT_T_MIN = 2100              # panda NISSAN_LEAF_T_MIN: most acceleration allowed
 
 BRAKE_PRESSURE_MAX = 659           # stock ceiling, 0.5-count units
-BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below PROPILOT_ACCEL_MIN
+BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below the regen limit
 STOP_PRESSURE_RAMP = 250.0         # counts/s while building the standstill hold
 STOP_V_EGO = 0.5                   # m/s, below which the standstill hold is built
+# Regen fades out at low speed: below REGEN_FADE_HI_KPH the motor can no longer deliver
+# PROPILOT_ACCEL_MIN and at a standstill it delivers nothing, so the friction brake has to
+# take over the whole request. Measured on stock: pressure while braking has a median of 74
+# counts at 10-15 kph and 235 at 0-5 kph. Without this the car creeps at walking pace.
+REGEN_FADE_HI_KPH = 12.0
+REGEN_FADE_LO_KPH = 2.0
 
 # 0x239/0x180 are re-emitted on the chassis bus at the rates the ADAS used.
 CRUISE_THROTTLE_DIV = 2            # every other 100 Hz frame -> 50 Hz
@@ -160,8 +166,15 @@ def accel_to_t(accel: float) -> int:
   return int(round(float(np.interp(accel, ACCEL_BP, T_BP))))
 
 
-def accel_to_brake_pressure(accel: float) -> int:
-  pressure = max(0.0, PROPILOT_ACCEL_MIN - accel) * BRAKE_PRESSURE_GAIN
+def regen_accel_limit(v_ego: float) -> float:
+  """Most deceleration regen can still deliver at this speed, m/s^2 (negative)."""
+  frac = np.clip((v_ego * 3.6 - REGEN_FADE_LO_KPH) / (REGEN_FADE_HI_KPH - REGEN_FADE_LO_KPH), 0.0, 1.0)
+  return float(PROPILOT_ACCEL_MIN * frac)
+
+
+def accel_to_brake_pressure(accel: float, v_ego: float) -> int:
+  """Friction-brake request that makes up whatever regen cannot deliver at this speed."""
+  pressure = max(0.0, regen_accel_limit(v_ego) - accel) * BRAKE_PRESSURE_GAIN
   return int(round(min(pressure, BRAKE_PRESSURE_MAX)))
 
 

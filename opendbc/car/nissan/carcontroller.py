@@ -125,7 +125,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     v_ego = CS.out.vEgo
 
     accel = float(np.clip(actuators.accel, leaf_long.ACCEL_MIN, leaf_long.ACCEL_MAX))
-    drive_pressure = leaf_long.accel_to_brake_pressure(accel) if accel < leaf_long.PROPILOT_ACCEL_MIN else 0
+    # regen cannot deliver much (or anything) at low speed, so the friction brake takes over
+    regen_limit = leaf_long.regen_accel_limit(v_ego)
+    drive_pressure = leaf_long.accel_to_brake_pressure(accel, v_ego) if accel < regen_limit else 0
     in_stop_phase = long_allowed and stopping and not self.leaf_hold_latched and v_ego < leaf_long.STOP_V_EGO
 
     if not long_allowed:
@@ -165,7 +167,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     else:
       self.leaf_stopping = False
       self.leaf_stop_pressure = 0.
-      if accel < leaf_long.PROPILOT_ACCEL_MIN:
+      if accel < regen_limit:
         t = leaf_long.PROPILOT_BRAKE_T
         pressure = drive_pressure
         brake_mode = True
