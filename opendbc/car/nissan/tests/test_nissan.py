@@ -68,8 +68,8 @@ class TestNissanLeafLong(unittest.TestCase):
     return can_sends
 
   def _settle(self, cc):
-    """Step through the post-engage settle window so longitudinal actuation is allowed."""
-    for _ in range(leaf_long.ENGAGE_SETTLE_FRAMES + 1):
+    """Step until the panda has seen our engaged CRUISE_STATE, which unlocks actuation."""
+    for _ in range(leaf_long.CRUISE_STATE_DIV + 1):
       self._step(cc)
 
   def _press(self, frames=5):
@@ -201,8 +201,9 @@ class TestNissanLeafLong(unittest.TestCase):
   def test_long_request_respects_actuation_gate(self):
     # The panda allows a non-neutral 0x2B0 only while controls_allowed and the driver is
     # off the gas (get_longitudinal_allowed). Mirror that in Python so we never send a
-    # request it will reject: gas press -> neutral at once, one extra neutral frame after
-    # release for the panda's gas_pressed_prev lag, then resume.
+    # request it will reject: gas press neutralises the request at once (but keeps the ACC
+    # engaged bit, like stock), one extra neutral frame after release for gas_pressed_prev,
+    # then resume.
     self._step()
     self._press()  # engage at 36 km/h
 
@@ -223,14 +224,43 @@ class TestNissanLeafLong(unittest.TestCase):
     self.gas = 255
     t, dat = accel_t(self._step(cc))
     self.assertEqual(t, leaf_long.PROPILOT_INACTIVE_T)
-    self.assertFalse(dat[4] & 0x40)  # engaged bit cleared too
+    self.assertTrue(dat[4] & 0x40)  # ACC engaged bit stays set through the override
 
     self.gas = 0
-    t, _ = accel_t(self._step(cc))
+    t, dat = accel_t(self._step(cc))
     self.assertEqual(t, leaf_long.PROPILOT_INACTIVE_T)  # gas_pressed_prev lag frame
+    self.assertTrue(dat[4] & 0x40)
 
-    t, _ = accel_t(self._step(cc))
+    t, dat = accel_t(self._step(cc))
     self.assertNotEqual(t, leaf_long.PROPILOT_INACTIVE_T)
+    self.assertTrue(dat[4] & 0x40)
+
+  def test_no_actuation_before_the_panda_sees_engagement(self):
+    # The panda enters longitudinal controls on the engaged CRUISE_STATE we send, and only
+    # then accepts a non-neutral 0x2B0. Wait for that frame instead of a fixed timer, and
+    # start actuating the moment it has gone out.
+    self._step()
+    self._press()
+
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.longActive = True
+    cc.actuators.accel = 0.5
+    cc.actuators.longControlState = LongCtrlState.pid
+
+    engaged_frame_seen = False
+    actuated = False
+    for _ in range(leaf_long.CRUISE_STATE_DIV):
+      sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+      cruise_state = sent.get((0x30f, leaf_long.V_CAN_BUS))
+      if cruise_state is not None and cruise_state[0] & 0x08:  # CRUISE_ENABLED
+        engaged_frame_seen = True
+      dat = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
+      if ((dat[2] << 4) | (dat[1] & 0xF)) != leaf_long.PROPILOT_INACTIVE_T:
+        self.assertTrue(engaged_frame_seen, "requested before the panda saw the engagement")
+        actuated = True
+
+    self.assertTrue(actuated, "never actuated after the engaged CRUISE_STATE went out")
 
   def test_cruise_throttle_forward_strips_car_state_bits(self):
     # 0x239 b4 on the chassis bus keeps only the driver-brake bit + the ADAS counter.
@@ -282,26 +312,34 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
     self.assertFalse(accel[4] & 0x40)
 
-  def test_adas_status_follows_cruise_state(self):
+  def test_adas_status_tracks_long_engaged_bit(self):
+    # Stock keeps ADAS_STATUS.ACC_ENGAGED equal to the 0x2B0 engaged flag, and the CCM only
+    # acts on 0x2B0/0x1C3 while it is set. Keep them in lockstep rather than tying it to
+    # cruiseState.enabled (which stays 1 through a gas override while 0x2B0 goes neutral).
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = 0.0
+    cc.actuators.longControlState = LongCtrlState.pid
+
     def status():
-      cc = structs.CarControl()
-      cc.enabled = True
-      cc.latActive = True
-      cc.longActive = True
-      cc.actuators.accel = 0.0
-      cc.actuators.longControlState = LongCtrlState.pid
-      # 50 Hz: not in every frame
       for _ in range(leaf_long.ADAS_STATUS_DIV):
         sent = {m[0]: m[1] for m in self._step(cc) if m[2] == leaf_long.CHASSIS_BUS}
         if 0x28f in sent:
-          return sent[0x28f]
+          return sent[0x28f], sent[0x2b0]
       raise AssertionError("ADAS_STATUS not sent")
 
-    self.assertFalse(status()[2] & 0x40)
+    dat, accel = status()
+    self.assertFalse(dat[2] & 0x40)   # ACC_ENGAGED
+    self.assertFalse(accel[4] & 0x40)  # 0x2B0 engaged
+
     self._press()  # SET engages the emulated cruise
-    dat = status()
+    self._settle(cc)
+    dat, accel = status()
     self.assertTrue(dat[2] & 0x40)
-    self.assertTrue(dat[3] & 0x10)
+    self.assertTrue(accel[4] & 0x40)
+    self.assertTrue(dat[3] & 0x10)   # AVAILABLE
 
   def test_adas_heartbeat(self):
     cc = structs.CarControl()

@@ -99,10 +99,6 @@ STOP_V_EGO = 0.5                   # m/s, below which the standstill hold is bui
 CRUISE_THROTTLE_DIV = 2            # every other 100 Hz frame -> 50 Hz
 PROPULSION_FEEDBACK_DIV = 1        # every frame -> 100 Hz
 CRUISE_STATE_DIV = 10              # -> 10 Hz
-# The panda grants longitudinal controls_allowed from our emulated CRUISE_STATE, which we
-# only send at 10 Hz, so it can lag an engagement by up to ~100 ms. Hold neutral for this
-# long after engaging so we never request acceleration before the panda allows it.
-ENGAGE_SETTLE_FRAMES = 15          # 150 ms at 100 Hz
 ADAS_STATUS_DIV = 2                # -> 50 Hz, ACC status the CCM needs to act
 ADAS_HEARTBEAT_DIV = 8             # -> 12.5 Hz, the rate the ADAS sent it at
 ADAS_CAMERA_DIV = 8                # -> 12.5 Hz, the front-camera status frames

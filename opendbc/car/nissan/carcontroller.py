@@ -34,7 +34,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_stopping = False
     self.leaf_stop_pressure = 0.
     self.leaf_gas_prev = False
-    self.leaf_settle_frames = 0
+    self.leaf_cruise_enabled_sent = False
 
     # When the ADAS takeover (silencing) was started; None until the first onroad cycle.
     self.leaf_takeover_start: float | None = None
@@ -68,6 +68,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.frame % leaf_long.CRUISE_STATE_DIV == 0:
       counters = self.frame // leaf_long.CRUISE_STATE_DIV
       enabled = emulating and CS.out.cruiseState.enabled
+      # The panda enters and exits longitudinal controls on the CRUISE_ENABLED bit of the
+      # CRUISE_STATE we send (nissan_tx_hook), so this is what it currently believes.
+      self.leaf_cruise_enabled_sent = enabled
       can_sends.append(leaf_long.create_cruise_state(self.packer, enabled, emulating and self.leaf_hold_latched, counters))
 
     if self.frame % leaf_long.HUD_DIV == 0:
@@ -107,15 +110,15 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
   def _leaf_long_chassis(self, CC, CS) -> list:
     """Chassis-side long control + forwards, only once the ADAS is silenced."""
-    # Mirror the panda's longitudinal gate (controls_allowed && !gas_pressed_prev) so we
-    # never emit a request it rejects. controls_allowed follows our emulated CRUISE_STATE
-    # (10 Hz) and clears the instant the driver touches the gas, so require the engage state
-    # to settle before actuating and hold one frame after release for gas_pressed_prev.
+    # Mirror the panda's longitudinal gate (controls_allowed && !gas_pressed_prev) so we never
+    # emit a request it rejects. controls_allowed follows the CRUISE_STATE we send ourselves, so
+    # it is only granted once that frame has gone out (up to one 10 Hz period late); the driver's
+    # gas clears it too, but that must only neutralise the request - the ACC engaged bit itself
+    # stays set through an override, exactly as the stock ADAS does.
     actuators = CC.actuators
-    engage_cond = CC.longActive and CS.out.cruiseState.enabled
-    self.leaf_settle_frames = min(self.leaf_settle_frames + 1, leaf_long.ENGAGE_SETTLE_FRAMES) if engage_cond else 0
-    long_allowed = engage_cond and self.leaf_settle_frames >= leaf_long.ENGAGE_SETTLE_FRAMES and \
-                   not (CS.out.gasPressed or self.leaf_gas_prev)
+    acc_engaged = CS.out.cruiseState.enabled
+    engage_cond = CC.longActive and acc_engaged and self.leaf_cruise_enabled_sent
+    long_allowed = engage_cond and not (CS.out.gasPressed or self.leaf_gas_prev)
     self.leaf_gas_prev = CS.out.gasPressed
     stopping = actuators.longControlState == LongCtrlState.stopping
     v_ego = CS.out.vEgo
@@ -131,7 +134,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       t = leaf_long.PROPILOT_INACTIVE_T
       pressure = 0
       brake_mode = False
-      active = False
+      # ACC is still engaged through a gas override: only the request goes neutral, the engaged
+      # bit stays set (stock keeps 0x2B0 engaged and 0x28F ACC_ENGAGED = 1 through one).
+      active = acc_engaged
     elif self.leaf_hold_latched:
       if not stopping:
         self.leaf_hold_latched = False
@@ -177,7 +182,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     if self.frame % leaf_long.ADAS_STATUS_DIV == 0:
       status_counters = self.frame // leaf_long.ADAS_STATUS_DIV
-      can_sends.append(leaf_long.create_adas_status(self.packer, CS.out.cruiseState.enabled,
+      # ACC_ENGAGED tracks the 0x2B0 engaged bit, exactly as stock does, so the CCM never
+      # sees ACC_ENGAGED=1 while the request itself says not engaged (e.g. gas override).
+      can_sends.append(leaf_long.create_adas_status(self.packer, active,
                                                     CS.out.cruiseState.available, status_counters))
 
     if self.frame % leaf_long.ADAS_HEARTBEAT_DIV == 0:
