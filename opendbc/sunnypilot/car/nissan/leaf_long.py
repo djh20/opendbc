@@ -88,6 +88,7 @@ ACCEL_MIN = -3.0
 ACCEL_MAX = ACCEL_BP[-1]
 PROPILOT_INACTIVE_T = 2595         # stock idle request
 PROPILOT_BRAKE_T = 3415            # stock "friction brake" marker
+PROPILOT_T_MIN = 2100              # panda NISSAN_LEAF_T_MIN: most acceleration allowed
 
 BRAKE_PRESSURE_MAX = 659           # stock ceiling, 0.5-count units
 BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below PROPILOT_ACCEL_MIN
@@ -98,6 +99,10 @@ STOP_V_EGO = 0.5                   # m/s, below which the standstill hold is bui
 CRUISE_THROTTLE_DIV = 2            # every other 100 Hz frame -> 50 Hz
 PROPULSION_FEEDBACK_DIV = 1        # every frame -> 100 Hz
 CRUISE_STATE_DIV = 10              # -> 10 Hz
+# The panda grants longitudinal controls_allowed from our emulated CRUISE_STATE, which we
+# only send at 10 Hz, so it can lag an engagement by up to ~100 ms. Hold neutral for this
+# long after engaging so we never request acceleration before the panda allows it.
+ENGAGE_SETTLE_FRAMES = 15          # 150 ms at 100 Hz
 ADAS_STATUS_DIV = 2                # -> 50 Hz, ACC status the CCM needs to act
 ADAS_HEARTBEAT_DIV = 8             # -> 12.5 Hz, the rate the ADAS sent it at
 ADAS_CAMERA_DIV = 8                # -> 12.5 Hz, the front-camera status frames
@@ -226,7 +231,7 @@ def create_session_request() -> CanData:
 
 def create_accel_command(t: int, counter: int, active: bool, state: int) -> CanData:
   """0x2B0 propulsion/regen request. `state` is the live ADAS state byte."""
-  t = max(0, min(int(t), 0xFFF))
+  t = max(PROPILOT_T_MIN, min(int(t), PROPILOT_BRAKE_T))
   inverse = (~t) & 0xFFF
   # d7 carries a 2-bit field with its complement; the stock friction-brake marker
   # always pairs T=3415 with 2, everything else varies freely. 0 is safe for our scale.
@@ -259,7 +264,7 @@ def adas_state_byte(cruise_throttle_msg: dict) -> int:
 
 def create_brake_command(pressure: int, counter: int, active: bool, brake_mode: bool) -> CanData:
   """0x1C3 friction-brake request, pressure in 0.5-count units."""
-  pressure = max(0, min(int(pressure), 0x3FF))
+  pressure = max(0, min(int(pressure), BRAKE_PRESSURE_MAX))
   dat = bytearray(8)
   dat[0] = (pressure >> 4) & 0x3F
   dat[1] = (pressure & 0xF) << 4
@@ -366,8 +371,11 @@ class LeafLongState:
   and the ProPILOT HUD once it is silenced.
   """
   LONG_PRESS_FRAMES = int(0.5 * 100)   # 100 Hz car state
-  MIN_SET_SPEED_KPH = 30.
-  MAX_SET_SPEED_KPH = 145.
+  # The set speed the car accepts is PROPILOT_HUD.SET_SPEED, raw 1..254 -> 0..253 (raw 0 is
+  # "off", 255 is "on, no set speed"). Use that whole range instead of the stock ProPILOT
+  # floor; openpilot's own V_CRUISE_MAX (145) still caps the actual control target.
+  MIN_SET_SPEED_KPH = 0.
+  MAX_SET_SPEED_KPH = 253.
 
   def __init__(self):
     self.enabled = False

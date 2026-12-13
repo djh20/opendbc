@@ -33,6 +33,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_hold_latched = False
     self.leaf_stopping = False
     self.leaf_stop_pressure = 0.
+    self.leaf_gas_prev = False
+    self.leaf_settle_frames = 0
 
     # When the ADAS takeover (silencing) was started; None until the first onroad cycle.
     self.leaf_takeover_start: float | None = None
@@ -105,16 +107,24 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
   def _leaf_long_chassis(self, CC, CS) -> list:
     """Chassis-side long control + forwards, only once the ADAS is silenced."""
-    long_active = CC.longActive
+    # Mirror the panda's longitudinal gate (controls_allowed && !gas_pressed_prev) so we
+    # never emit a request it rejects. controls_allowed follows our emulated CRUISE_STATE
+    # (10 Hz) and clears the instant the driver touches the gas, so require the engage state
+    # to settle before actuating and hold one frame after release for gas_pressed_prev.
     actuators = CC.actuators
+    engage_cond = CC.longActive and CS.out.cruiseState.enabled
+    self.leaf_settle_frames = min(self.leaf_settle_frames + 1, leaf_long.ENGAGE_SETTLE_FRAMES) if engage_cond else 0
+    long_allowed = engage_cond and self.leaf_settle_frames >= leaf_long.ENGAGE_SETTLE_FRAMES and \
+                   not (CS.out.gasPressed or self.leaf_gas_prev)
+    self.leaf_gas_prev = CS.out.gasPressed
     stopping = actuators.longControlState == LongCtrlState.stopping
     v_ego = CS.out.vEgo
 
     accel = float(np.clip(actuators.accel, leaf_long.ACCEL_MIN, leaf_long.ACCEL_MAX))
     drive_pressure = leaf_long.accel_to_brake_pressure(accel) if accel < leaf_long.PROPILOT_ACCEL_MIN else 0
-    in_stop_phase = long_active and stopping and not self.leaf_hold_latched and v_ego < leaf_long.STOP_V_EGO
+    in_stop_phase = long_allowed and stopping and not self.leaf_hold_latched and v_ego < leaf_long.STOP_V_EGO
 
-    if not long_active:
+    if not long_allowed:
       self.leaf_hold_latched = False
       self.leaf_stopping = False
       self.leaf_stop_pressure = 0.

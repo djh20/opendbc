@@ -34,6 +34,7 @@ class TestNissanLeafLong(unittest.TestCase):
     self.set_pressed = 0
     self.res_pressed = 0
     self.propilot_pressed = 0
+    self.gas = 0
 
   def tearDown(self):
     leaf_long.set_adas_disabled(None)
@@ -49,7 +50,7 @@ class TestNissanLeafLong(unittest.TestCase):
       self.packer.make_can_msg("ESP", 0, {"ESP_DISABLED": 0}),
       self.packer.make_can_msg("PROPULSION_FEEDBACK", 0, {"D": 0.}),
       self.packer.make_can_msg("CRUISE_THROTTLE", 0, {
-        "GAS_PEDAL": 0, "GAS_PEDAL_INVERTED": 255, "USER_BRAKE_PRESSED": 0,
+        "GAS_PEDAL": self.gas, "GAS_PEDAL_INVERTED": 255, "USER_BRAKE_PRESSED": 0,
         "CRUISE_AVAILABLE": int(self.available),
         "SET_BUTTON": self.set_pressed, "RES_BUTTON": self.res_pressed,
         "PROPILOT_BUTTON": self.propilot_pressed, "CANCEL_BUTTON": 0,
@@ -65,6 +66,11 @@ class TestNissanLeafLong(unittest.TestCase):
     _, can_sends = self.CI.apply(cc.as_reader(), cc_sp or structs.CarControlSP(), self.now)
     self.now += int(DT_CTRL * 1e9)
     return can_sends
+
+  def _settle(self, cc):
+    """Step through the post-engage settle window so longitudinal actuation is allowed."""
+    for _ in range(leaf_long.ENGAGE_SETTLE_FRAMES + 1):
+      self._step(cc)
 
   def _press(self, frames=5):
     """Hold SET for `frames` 100 Hz ticks."""
@@ -110,6 +116,15 @@ class TestNissanLeafLong(unittest.TestCase):
     self._press(frames=leaf_long.LeafLongState.LONG_PRESS_FRAMES + 5)  # long SET press -> -5 km/h
     self.assertAlmostEqual(self.CI.CS.out.cruiseState.speed, v_cruise - 5 * 0.27778, places=2)
 
+  def test_set_speed_uses_full_field_range(self):
+    # The set speed uses the whole PROPILOT_HUD.SET_SPEED range, not the stock 30 km/h floor,
+    # so engaging below 30 km/h sets the actual road speed instead of clamping up to 30.
+    self.v_ego = 6.0  # 21.6 km/h
+    self._step()
+    self._press()
+    self.assertTrue(self.CI.CS.out.cruiseState.enabled)
+    self.assertAlmostEqual(self.CI.CS.out.cruiseState.speed, self.v_ego, places=2)
+
   def test_resume_button_adjusts_up(self):
     self._step()
     self._press()  # engage with SET
@@ -142,15 +157,20 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertFalse(self.CI.CS.out.cruiseState.enabled)
 
   def test_emits_adas_frames(self):
+    self._step()
+    self._press()  # engage: active long requests require the emulated cruise state on
     cc = structs.CarControl()
     cc.enabled = True
     cc.latActive = True
     cc.longActive = True
     cc.actuators.accel = 0.5
     cc.actuators.longControlState = LongCtrlState.pid
-    can_sends = self._step(cc)
+    # Collect a full period so the slower periodic frames (tester present is 2 s) are seen.
+    sent = {}
+    for _ in range(int(leaf_long.ADAS_TESTER_PRESENT_INTERVAL_S / DT_CTRL) + 20):
+      for m in self._step(cc):
+        sent[(m[0], m[2])] = m[1]
 
-    sent = {(m[0], m[2]): m[1] for m in can_sends}
     for key in ((0x2b0, leaf_long.CHASSIS_BUS), (0x1c3, leaf_long.CHASSIS_BUS),
                 (0x30f, leaf_long.V_CAN_BUS), (0x2b1, leaf_long.V_CAN_BUS),
                 (0x4cc, leaf_long.V_CAN_BUS), (0x239, leaf_long.CHASSIS_BUS),
@@ -177,6 +197,40 @@ class TestNissanLeafLong(unittest.TestCase):
     brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
     self.assertEqual(brake[7], (0x01 + 0xC3 + sum(brake[:7])) & 0xFF)
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
+
+  def test_long_request_respects_actuation_gate(self):
+    # The panda allows a non-neutral 0x2B0 only while controls_allowed and the driver is
+    # off the gas (get_longitudinal_allowed). Mirror that in Python so we never send a
+    # request it will reject: gas press -> neutral at once, one extra neutral frame after
+    # release for the panda's gas_pressed_prev lag, then resume.
+    self._step()
+    self._press()  # engage at 36 km/h
+
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.longActive = True
+    cc.actuators.accel = 0.5
+    cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
+
+    def accel_t(sends):
+      dat = {(m[0], m[2]): m[1] for m in sends}[(0x2b0, leaf_long.CHASSIS_BUS)]
+      return (dat[2] << 4) | (dat[1] & 0xF), dat
+
+    t, _ = accel_t(self._step(cc))
+    self.assertNotEqual(t, leaf_long.PROPILOT_INACTIVE_T)
+
+    self.gas = 255
+    t, dat = accel_t(self._step(cc))
+    self.assertEqual(t, leaf_long.PROPILOT_INACTIVE_T)
+    self.assertFalse(dat[4] & 0x40)  # engaged bit cleared too
+
+    self.gas = 0
+    t, _ = accel_t(self._step(cc))
+    self.assertEqual(t, leaf_long.PROPILOT_INACTIVE_T)  # gas_pressed_prev lag frame
+
+    t, _ = accel_t(self._step(cc))
+    self.assertNotEqual(t, leaf_long.PROPILOT_INACTIVE_T)
 
   def test_cruise_throttle_forward_strips_car_state_bits(self):
     # 0x239 b4 on the chassis bus keeps only the driver-brake bit + the ADAS counter.
@@ -291,12 +345,15 @@ class TestNissanLeafLong(unittest.TestCase):
       self.assertEqual(seen[addr], frames // leaf_long.ADAS_CAMERA_DIV, hex(addr))
 
   def test_friction_brake_and_standstill_hold(self):
+    self._step()
+    self._press()  # engage: active long requests require the emulated cruise state on
     cc = structs.CarControl()
     cc.enabled = True
     cc.latActive = True
     cc.longActive = True
     cc.actuators.accel = -1.5
     cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
     can_sends = self._step(cc)
     sent = {m[0]: m[1] for m in can_sends if m[2] == leaf_long.CHASSIS_BUS}
     self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
