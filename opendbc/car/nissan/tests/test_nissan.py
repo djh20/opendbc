@@ -74,7 +74,10 @@ class TestNissanLeafLong(unittest.TestCase):
     self.set_pressed = 0
     self._step()
 
-  def test_propilot_button_makes_cruise_available(self):
+  def test_cruise_available_follows_car_bit(self):
+    # ProPILOT availability is the car's own CRUISE_AVAILABLE bit; the VCM toggles it from
+    # the ProPILOT button. Pressing the button alone must not make us claim availability,
+    # otherwise openpilot engages lateral before the panda sees acc_main go high.
     self.available = False
     self._step()
     self.assertFalse(self.CI.CS.out.cruiseState.available)
@@ -83,7 +86,15 @@ class TestNissanLeafLong(unittest.TestCase):
     self._step()
     self.propilot_pressed = 0
     self._step()
+    self.assertFalse(self.CI.CS.out.cruiseState.available)
+
+    self.available = True
+    self._step()
     self.assertTrue(self.CI.CS.out.cruiseState.available)
+
+    self.available = False
+    self._step()
+    self.assertFalse(self.CI.CS.out.cruiseState.available)
 
   def test_set_engages_and_adjusts_set_speed(self):
     self._step()

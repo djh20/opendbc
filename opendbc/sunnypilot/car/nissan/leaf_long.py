@@ -375,8 +375,6 @@ class LeafLongState:
     self.v_cruise_kph = 0.
     self.v_cruise_last_kph = 0.
 
-    self._propilot_on = False
-    self._raw_available_prev = False
     self._button_prev = {}
     self._button_frames = {}
     self._pending_adjust = None
@@ -385,19 +383,7 @@ class LeafLongState:
     return bool(msg.get(f"{name}_BUTTON", 0))
 
   def update(self, cruise_throttle_msg: dict, v_ego: float, brake_pressed: bool, force_cancel: bool) -> None:
-    buttons = {b: self._button(cruise_throttle_msg, b) for b in ("SET", "RES", "CANCEL", "PROPILOT")}
-
-    raw_available = bool(cruise_throttle_msg.get("CRUISE_AVAILABLE", 0))
-    if raw_available and not self._raw_available_prev:
-      # The car told us ProPILOT is on. Latch it so a VCM that stops reporting it
-      # while the ADAS is silenced cannot strand us without cruise available.
-      self._propilot_on = True
-    self._raw_available_prev = raw_available
-
-    if buttons["PROPILOT"] and not self._button_prev.get("PROPILOT", False):
-      self._propilot_on = not self._propilot_on
-      if not self._propilot_on:
-        self._cancel()
+    buttons = {b: self._button(cruise_throttle_msg, b) for b in ("SET", "RES", "CANCEL")}
 
     if buttons["CANCEL"] and not self._button_prev.get("CANCEL", False):
       self._cancel()
@@ -408,7 +394,10 @@ class LeafLongState:
     if force_cancel and self.enabled:
       self._cancel()
 
-    self.available = self._propilot_on or raw_available or self.enabled
+    # ProPILOT on/off is the car's own CRUISE_AVAILABLE bit, which the VCM toggles from the
+    # ProPILOT button. Mirroring the button here would lead the car by a few frames and make
+    # openpilot request lateral before the panda sees acc_main go high, so keep one source.
+    self.available = bool(cruise_throttle_msg.get("CRUISE_AVAILABLE", 0))
     if not self.available:
       self._cancel()
 
