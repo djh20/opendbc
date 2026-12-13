@@ -35,6 +35,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_stop_pressure = 0.
     self.leaf_gas_prev = False
     self.leaf_cruise_enabled_sent = False
+    self.leaf_long_aux = 0
 
     # When the ADAS takeover (silencing) was started; None until the first onroad cycle.
     self.leaf_takeover_start: float | None = None
@@ -175,8 +176,15 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       active = True
 
     state = leaf_long.adas_state_byte(CS.cruise_throttle_msg)
+    self.leaf_long_aux = (self.leaf_long_aux + 1) & 0x3
+    if t == leaf_long.PROPILOT_BRAKE_T:
+      aux = leaf_long.AUX_BRAKE
+    elif t == leaf_long.PROPILOT_INACTIVE_T:
+      aux = leaf_long.AUX_IDLE
+    else:
+      aux = self.leaf_long_aux
     can_sends = [
-      leaf_long.create_accel_command(t, self.frame, active, state),
+      leaf_long.create_accel_command(t, self.frame, active, state, aux),
       leaf_long.create_brake_command(pressure, self.frame, active and pressure > 0, brake_mode),
     ]
 

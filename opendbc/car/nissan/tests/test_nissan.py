@@ -198,6 +198,34 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertEqual(brake[7], (0x01 + 0xC3 + sum(brake[:7])) & 0xFF)
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
 
+  def test_propulsion_aux_field_matches_stock(self):
+    # 0x2B0 d7 is a 2-bit value protected by its complement in the upper two bits. Stock
+    # pins it to 0 while the request idles and to 2 while it asks for the friction brake,
+    # and rolls it every frame while it is actually driving. A frozen value is not stock.
+    self._step()
+    self._press()
+
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.longActive = True
+    cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
+
+    def aux_of(sends):
+      dat = {(m[0], m[2]): m[1] for m in sends}[(0x2b0, leaf_long.CHASSIS_BUS)]
+      self.assertEqual((dat[7] >> 2) ^ (dat[7] & 0x3), 0x3)  # value + complement
+      return dat[7]
+
+    cc.actuators.accel = 0.5
+    rolling = [aux_of(self._step(cc)) for _ in range(8)]
+    self.assertGreater(len(set(rolling)), 1, "aux must roll while driving")
+
+    cc.actuators.accel = -2.0  # friction brake
+    self.assertEqual(aux_of(self._step(cc)), leaf_long.AUX_BRAKE << 2 | (~leaf_long.AUX_BRAKE & 0x3))
+
+    self.gas = 255  # idle request during an override
+    self.assertEqual(aux_of(self._step(cc)), leaf_long.AUX_IDLE << 2 | (~leaf_long.AUX_IDLE & 0x3))
+
   def test_long_request_respects_actuation_gate(self):
     # The panda allows a non-neutral 0x2B0 only while controls_allowed and the driver is
     # off the gas (get_longitudinal_allowed). Mirror that in Python so we never send a
@@ -261,6 +289,23 @@ class TestNissanLeafLong(unittest.TestCase):
         actuated = True
 
     self.assertTrue(actuated, "never actuated after the engaged CRUISE_STATE went out")
+
+  def test_adas_state_byte_uses_stock_values_only(self):
+    # 0x2B0 STATE is 0x80 with the brake released and 0x40 with it pressed (bits 7:6), plus
+    # CRUISE_AVAILABLE in bit 5, so only 0x8C/0xAC/0x4C/0x6C ever go out. The car answers any
+    # other value by dropping cruise availability (0x239 unsure1 = 40) and, while engaged,
+    # latching its fault state (unsure1 = 46), which is what killed ACC.
+    for brake in (0, 1):
+      for available in (0, 1):
+        state = leaf_long.adas_state_byte({"USER_BRAKE_PRESSED": brake, "CRUISE_AVAILABLE": available})
+        self.assertIn(state, (0x4C, 0x6C, 0x8C, 0xAC))
+        self.assertEqual(bool(state & 0x40), bool(brake))
+        self.assertEqual(bool(state & 0x20), bool(available))
+
+    # the car's brake bit is the only thing that moves bits 7:6; its counter toggles must not
+    for unknown_b4_6 in (0, 1):
+      self.assertEqual(leaf_long.adas_state_byte({"USER_BRAKE_PRESSED": 0, "CRUISE_AVAILABLE": 1,
+                                                  "unknown_b4_6": unknown_b4_6}), 0xAC)
 
   def test_cruise_throttle_forward_strips_car_state_bits(self):
     # 0x239 b4 on the chassis bus keeps only the driver-brake bit + the ADAS counter.

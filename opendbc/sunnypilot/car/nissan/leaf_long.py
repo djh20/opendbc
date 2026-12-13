@@ -88,6 +88,10 @@ ACCEL_MIN = -3.0
 ACCEL_MAX = ACCEL_BP[-1]
 PROPILOT_INACTIVE_T = 2595         # stock idle request
 PROPILOT_BRAKE_T = 3415            # stock "friction brake" marker
+# 0x2B0 d7 is a 2-bit value with its complement in the upper two bits. Stock pins it while
+# the request is not doing anything and rolls it every frame while it is driving the car.
+AUX_IDLE = 0
+AUX_BRAKE = 2
 PROPILOT_T_MIN = 2100              # panda NISSAN_LEAF_T_MIN: most acceleration allowed
 
 BRAKE_PRESSURE_MAX = 659           # stock ceiling, 0.5-count units
@@ -225,13 +229,14 @@ def create_session_request() -> CanData:
   return CanData(ADAS_ECU_ADDR, dat.ljust(8, b"\x00"), ADAS_TESTER_PRESENT_BUS)
 
 
-def create_accel_command(t: int, counter: int, active: bool, state: int) -> CanData:
+def create_accel_command(t: int, counter: int, active: bool, state: int, aux: int) -> CanData:
   """0x2B0 propulsion/regen request. `state` is the live ADAS state byte."""
   t = max(PROPILOT_T_MIN, min(int(t), PROPILOT_BRAKE_T))
   inverse = (~t) & 0xFFF
-  # d7 carries a 2-bit field with its complement; the stock friction-brake marker
-  # always pairs T=3415 with 2, everything else varies freely. 0 is safe for our scale.
-  aux = 2 if t == PROPILOT_BRAKE_T else 0
+  # d7 holds a 2-bit value protected by its complement in the upper two bits. Stock pins it
+  # to AUX_IDLE while the request idles, to AUX_BRAKE while it asks for the friction brake,
+  # and rolls it every frame while it is actually driving the car.
+  aux &= 0x3
   dat = bytes([
     inverse & 0xFF,
     (((inverse >> 8) & 0xF) << 4) | (t & 0xF),
@@ -246,14 +251,15 @@ def create_accel_command(t: int, counter: int, active: bool, state: int) -> CanD
 
 
 def adas_state_byte(cruise_throttle_msg: dict) -> int:
-  """0x2B0 STATE is derived from the live car state the ADAS sees in 0x239.
+  """0x2B0 STATE, derived from the live car state the ADAS sees in 0x239.
 
-  Measured on stock data: STATE = 0x0C | (b4[6] << 7) | (b4[5] << 6) | (cruise available << 5).
-  b4[6] and b4[5] carry vehicle/brake state, CRUISE_THROTTLE.CRUISE_AVAILABLE is b2[1].
+  Measured on stock data: bits 7:6 are 10 with the brake released and 01 with it pressed,
+  and bit 5 is CRUISE_THROTTLE.CRUISE_AVAILABLE. That gives exactly four values: 0x8C, 0xAC,
+  0x4C and 0x6C. Any other value makes the car drop cruise availability (0x239 unsure1 = 40)
+  and, if it happens while ACC is engaged, latch its fault state (unsure1 = 46).
   """
   state = 0x0C
-  state |= int(bool(cruise_throttle_msg.get("unknown_b4_6", 0))) << 7
-  state |= int(bool(cruise_throttle_msg.get("USER_BRAKE_PRESSED", 0))) << 6
+  state |= 0x40 if cruise_throttle_msg.get("USER_BRAKE_PRESSED", 0) else 0x80
   state |= int(bool(cruise_throttle_msg.get("CRUISE_AVAILABLE", 0))) << 5
   return state
 
