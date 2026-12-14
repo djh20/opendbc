@@ -129,6 +129,10 @@ TRIM_A_EGO_MIN = -6.0              # m/s^2, ignore implausible speed-filter spik
 # believes it is in standstill, so CRUISE_RESUME has to be sent before the first 0x2B0/0x1C3
 # command. The resume bit is held for this many 10 Hz CRUISE_STATE frames.
 CRUISE_RESUME_FRAMES = 3
+# 0x239 CRUISE_THROTTLE.unsure1 is the VCM's ACC state: 24 idle, 25/40 transitional, and 46
+# once it has latched its fault. The fault does not clear until the car is restarted, and from
+# then on the car ignores every longitudinal request, so openpilot must stop asking for one.
+CRUISE_THROTTLE_FAULT = 46
 # Regen fades out at low speed: below REGEN_FADE_HI_KPH the motor can no longer deliver
 # PROPILOT_ACCEL_MIN and at a standstill it delivers nothing, so the friction brake has to
 # take over the whole request. Measured on stock: pressure while braking has a median of 74
@@ -427,6 +431,7 @@ class LeafLongState:
   def __init__(self):
     self.enabled = False
     self.available = False
+    self.vcm_faulted = False
     self.v_cruise_kph = 0.
     self.v_cruise_last_kph = 0.
 
@@ -438,6 +443,18 @@ class LeafLongState:
     return bool(msg.get(f"{name}_BUTTON", 0))
 
   def update(self, cruise_throttle_msg: dict, v_ego: float, brake_pressed: bool, force_cancel: bool) -> None:
+    # ProPILOT on/off is the car's own CRUISE_AVAILABLE bit, which the VCM toggles from the
+    # ProPILOT button. Mirroring the button here would lead the car by a few frames and make
+    # openpilot request lateral before the panda sees acc_main go high, so keep one source.
+    self.available = bool(cruise_throttle_msg.get("CRUISE_AVAILABLE", 0))
+    if int(cruise_throttle_msg.get("unsure1", 0)) == CRUISE_THROTTLE_FAULT:
+      self.vcm_faulted = True
+    if self.vcm_faulted:
+      # Nothing longitudinal is accepted from here on, so stay disengaged: a SET press that
+      # looked like it worked would leave openpilot asking for a request the car ignores.
+      self._cancel()
+      return
+
     buttons = {b: self._button(cruise_throttle_msg, b) for b in ("SET", "RES", "CANCEL")}
 
     if buttons["CANCEL"] and not self._button_prev.get("CANCEL", False):
@@ -449,10 +466,6 @@ class LeafLongState:
     if force_cancel and self.enabled:
       self._cancel()
 
-    # ProPILOT on/off is the car's own CRUISE_AVAILABLE bit, which the VCM toggles from the
-    # ProPILOT button. Mirroring the button here would lead the car by a few frames and make
-    # openpilot request lateral before the panda sees acc_main go high, so keep one source.
-    self.available = bool(cruise_throttle_msg.get("CRUISE_AVAILABLE", 0))
     if not self.available:
       self._cancel()
 

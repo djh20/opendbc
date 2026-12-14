@@ -228,6 +228,10 @@ class CarState(CarStateBase, CarStateExt):
 
     ret.cruiseState.enabled = self.leaf_long.enabled
     ret.cruiseState.available = self.leaf_long.available
+    if self.leaf_long.vcm_faulted:
+      # The car latched its ACC fault: nothing longitudinal will be accepted again until it is
+      # restarted, so surface it as openpilot's own fault (visible alert, no engagement).
+      ret.accFaulted = True
     if self.leaf_long.enabled:
       ret.cruiseState.speed = self.leaf_long.v_cruise_kph * CV.KPH_TO_MS
       ret.cruiseState.speedCluster = ret.cruiseState.speed
