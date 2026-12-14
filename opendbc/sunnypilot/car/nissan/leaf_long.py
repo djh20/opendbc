@@ -97,7 +97,38 @@ PROPILOT_T_MIN = 2100              # panda NISSAN_LEAF_T_MIN: most acceleration 
 BRAKE_PRESSURE_MAX = 659           # stock ceiling, 0.5-count units
 BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below the regen limit
 STOP_PRESSURE_RAMP = 250.0         # counts/s while building the standstill hold
-STOP_V_EGO = 0.5                   # m/s, below which the standstill hold is built
+STOP_V_EGO = 0.2                   # m/s, below which the standstill hold is built
+# Stock hands the standstill hold over by releasing the friction pressure over ~0.25 s
+# (647 -> 0), not by dropping it in one frame. Dropping it leaves the car with neither the
+# ADAS request nor its own hold yet, so it can creep at walking pace.
+HOLD_RELEASE_RAMP = 2500.0         # counts/s while handing the hold to the car
+# The wheel-speed sensors read 0 below ~1 kph, so vEgo (and CarState.standstill) cannot tell
+# a real stop from a slow creep. openpilot therefore stays in the standstill state while the
+# car rolls forward at walking pace, so if we drop the friction request and the car's own
+# hold does not take over, the creep is invisible to the whole stack and repeats as
+# stop -> creep -> stop. Dwell at full pressure first, then keep a friction hold pressure
+# applied for the whole standstill instead of releasing to 0.
+HOLD_DWELL_S = 0.5                 # s at full pressure before declaring standstill
+HOLD_PRESSURE_FLOOR = 300.0        # counts kept applied for the whole standstill
+# Open-loop pressure alone cannot track the request at walking pace: the hydraulic brake is
+# very weak below ~120 counts and the regen/regen-cutoff changes with slope and conditions.
+# Drive 12 requested 0.3-0.6 m/s^2 at ~4 kph and got ~0.1 (the car coasted for a second),
+# then the car stopped with a ~2 m/s^2 lurch at ~1 kph. Trim the friction pressure on the
+# measured acceleration while braking at low speed so the delivered decel follows the request.
+TRIM_V_MAX = 3.0                   # m/s, only trim below this speed
+TRIM_KP = 150.0                    # counts per m/s^2 of decel error
+TRIM_KI = 200.0                    # counts per m/s^2 of decel error per second
+TRIM_I_BAND = 0.6                  # m/s^2, only integrate inside this error band (anti-windup)
+TRIM_KP_MAX = 250.0                # counts, cap on the proportional correction
+TRIM_MIN = -120.0                  # counts, how far the trim may cut the model pressure
+TRIM_MAX = 150.0                   # counts, how far the trim may add
+TRIM_A_EGO_MIN = -6.0              # m/s^2, ignore implausible speed-filter spikes
+# Leaving a standstill is a handshake, not just dropping CRUISE_STANDSTILL. Stock goes
+# 0x18 (standstill) -> 0x1c (standstill + resume) -> 0x0c (resume) -> 0x08. The CCM latches
+# its fault state (0x239 unsure1 = 46) if a propulsion request arrives while it still
+# believes it is in standstill, so CRUISE_RESUME has to be sent before the first 0x2B0/0x1C3
+# command. The resume bit is held for this many 10 Hz CRUISE_STATE frames.
+CRUISE_RESUME_FRAMES = 3
 # Regen fades out at low speed: below REGEN_FADE_HI_KPH the motor can no longer deliver
 # PROPILOT_ACCEL_MIN and at a standstill it delivers nothing, so the friction brake has to
 # take over the whole request. Measured on stock: pressure while braking has a median of 74
@@ -306,10 +337,11 @@ def create_adas_status(packer, engaged: bool, available: bool, counter: int):
   return packer.make_can_msg("ADAS_STATUS", CHASSIS_BUS, values)
 
 
-def create_cruise_state(packer, enabled: bool, standstill: bool, counter: int):
+def create_cruise_state(packer, enabled: bool, standstill: bool, resume: bool, counter: int):
   values = {
     "CRUISE_ENABLED": int(enabled),
     "CRUISE_STANDSTILL": int(standstill),
+    "CRUISE_RESUME": int(resume),
     "COUNTER": counter % 16,
   }
   dat = packer.make_can_msg("CRUISE_STATE", V_CAN_BUS, values)[1]

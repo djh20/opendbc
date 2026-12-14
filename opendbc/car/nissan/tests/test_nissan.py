@@ -465,16 +465,144 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
     self.assertGreater(((sent[0x1c3][0] & 0x3F) << 4) | (sent[0x1c3][1] >> 4), 0)
 
-    # stopped and holding: ramp the pressure to the ceiling, then hand over
+    # stopped and holding: ramp the pressure to the ceiling, then keep a friction hold
+    # (the wheel speeds read 0 while creeping below ~1 kph, so we cannot rely on the car's
+    # own hold and releasing to 0 is what let the car creep in drive 12)
     self.v_ego = 0.0
     cc.actuators.accel = -2.0
     cc.actuators.longControlState = LongCtrlState.stopping
     for _ in range(int(4.0 / DT_CTRL)):
       can_sends = self._step(cc)
     sent = {m[0]: m[1] for m in can_sends if m[2] == leaf_long.CHASSIS_BUS}
-    self.assertFalse(any(m[0] == 0x1C3 and (((m[1][0] & 0x3F) << 4) | (m[1][1] >> 4)) > 0
-                         for m in can_sends if m[2] == leaf_long.CHASSIS_BUS))
+    held_pressure = ((sent[0x1c3][0] & 0x3F) << 4) | (sent[0x1c3][1] >> 4)
+    self.assertEqual(held_pressure, int(leaf_long.HOLD_PRESSURE_FLOOR))
+    self.assertTrue(sent[0x1c3][5] & 0x80)  # friction brake still asserted while holding
     self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
+
+  def _hold_at_standstill(self):
+    self._step()
+    self._press()  # engage: active long requests require the emulated cruise state on
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = -2.0
+    cc.actuators.longControlState = LongCtrlState.stopping
+    self._settle(cc)
+    self.v_ego = 0.0
+    for _ in range(int(4.0 / DT_CTRL)):
+      self._step(cc)
+    return cc
+
+  def test_standstill_release_runs_stock_resume_handshake(self):
+    # Leaving a standstill is a handshake (0x18 -> 0x1c -> 0x0c -> 0x08), not just dropping
+    # CRUISE_STANDSTILL. Drive 11 commanded propulsion while the CCM still believed it was in
+    # standstill and the car latched its fault (0x239 unsure1 46) for the rest of the drive.
+    hold_cc = self._hold_at_standstill()
+
+    held = None
+    for _ in range(leaf_long.CRUISE_STATE_DIV):
+      cruise_state = {(m[0], m[2]): m[1] for m in self._step(hold_cc)}.get((0x30f, leaf_long.V_CAN_BUS))
+      if cruise_state is not None:
+        held = cruise_state[0]
+    self.assertEqual(held, 0x18)  # enabled + standstill, no resume
+
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = 0.5
+    cc.actuators.longControlState = LongCtrlState.pid
+
+    states = []
+    for _ in range(60):
+      sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+      cruise_state = sent.get((0x30f, leaf_long.V_CAN_BUS))
+      accel = sent.get((0x2b0, leaf_long.CHASSIS_BUS))
+      states.append((cruise_state[0] if cruise_state is not None else None,
+                     None if accel is None else bool(accel[4] & 0x40),
+                     None if accel is None else ((accel[2] << 4) | (accel[1] & 0xF))))
+
+    b0s = [s[0] for s in states if s[0] is not None]
+    self.assertEqual(b0s[0], 0x1c)                   # standstill + resume
+    self.assertEqual(b0s[1], 0x0c)                   # resume only
+    self.assertEqual(b0s[-1], 0x08)                  # back to moving, resume bit cleared
+    for prev, cur in zip(b0s, b0s[1:], strict=False):
+      self.assertFalse(prev == 0x18 and cur == 0x08, "released standstill without a resume phase")
+
+    # no propulsion before the first resume frame has gone out
+    first_motion = next(i for i, s in enumerate(states)
+                        if s[1] is not None and s[2] != leaf_long.PROPILOT_INACTIVE_T)
+    self.assertGreaterEqual(first_motion, next(i for i, s in enumerate(states) if s[0] == 0x1c))
+    self.assertTrue(states[first_motion][1])         # and it is an engaged request
+
+  def test_standstill_hold_does_not_build_while_still_rolling(self):
+    # Above STOP_V_EGO the stop phase must track the requested deceleration rather than
+    # ramping to the pressure ceiling, which made the last metres of a stop abrupt.
+    self._step()
+    self._press()
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = -0.5
+    cc.actuators.longControlState = LongCtrlState.stopping
+    self._settle(cc)
+
+    self.v_ego = 0.4
+    sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+    pressure = ((sent[(0x1c3, leaf_long.CHASSIS_BUS)][0] & 0x3F) << 4) | (sent[(0x1c3, leaf_long.CHASSIS_BUS)][1] >> 4)
+    self.assertLess(pressure, leaf_long.BRAKE_PRESSURE_MAX // 2)
+    self.assertFalse(self.CI.CC.leaf_hold_latched)
+
+  def test_standstill_hold_keeps_friction_applied(self):
+    # Wheel speeds read 0 below ~1 kph, so a slow creep is invisible to openpilot and to this
+    # controller. Do not release the friction request to 0 and hope the car's own hold takes
+    # over: ramp down to a hold floor and keep it applied for the whole standstill.
+    self._step()
+    self._press()
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = -2.0
+    cc.actuators.longControlState = LongCtrlState.stopping
+    self._settle(cc)
+    self.v_ego = 0.0
+
+    for _ in range(int(3.0 / DT_CTRL)):
+      self._step(cc)
+      if self.CI.CC.leaf_hold_latched:
+        break
+    self.assertTrue(self.CI.CC.leaf_hold_latched)
+
+    pressures = []
+    for _ in range(60):
+      sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+      accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
+      brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
+      self.assertEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
+      self.assertFalse(accel[4] & 0x40)  # propulsion fully idle while holding
+      pressures.append(((brake[0] & 0x3F) << 4) | (brake[1] >> 4))
+      self.assertTrue(brake[5] & 0x80)   # friction brake stays asserted for the whole hold
+
+    self.assertGreater(pressures[0], int(leaf_long.HOLD_PRESSURE_FLOOR))  # not cut in one frame
+    self.assertEqual(pressures[-1], int(leaf_long.HOLD_PRESSURE_FLOOR))    # held, not released
+
+  def test_low_speed_brake_trim_tracks_measured_decel(self):
+    ctrl = self.CI.CC
+
+    ctrl.leaf_brake_trim = 0.
+    # requested 0.4 m/s^2, only 0.1 delivered -> add pressure
+    self.assertGreater(ctrl._leaf_long_apply_trim(50, -0.4, 1.0, -0.1), 50)
+
+    ctrl.leaf_brake_trim = 0.
+    # a 2 m/s^2 lurch while 0.4 was requested -> cut pressure
+    self.assertLess(ctrl._leaf_long_apply_trim(150, -0.4, 0.5, -2.0), 150)
+
+    ctrl.leaf_brake_trim = 0.
+    # above TRIM_V_MAX the open-loop model is used as-is
+    self.assertEqual(ctrl._leaf_long_apply_trim(50, -0.4, 5.0, -0.1), 50)
 
   def test_silent_adas_bus_is_not_a_fault(self):
     # the ADAS unit is the only transmitter on its own V-CAN segment, so once it is

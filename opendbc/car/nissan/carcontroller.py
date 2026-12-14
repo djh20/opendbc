@@ -36,6 +36,19 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_gas_prev = False
     self.leaf_cruise_enabled_sent = False
     self.leaf_long_aux = 0
+    # Leaving a standstill runs a short resume handshake on CRUISE_STATE before the car
+    # is allowed to act on a propulsion/brake request again (see leaf_long.CRUISE_RESUME).
+    self.leaf_resuming = False
+    self.leaf_resume_ticks = 0
+    self.leaf_resume_announced = False
+    # Friction-brake pressure handed to the car's own hold after latching, released gradually.
+    self.leaf_hold_pressure = 0.
+    # Low-speed closed-loop trim added to the open-loop friction pressure model.
+    self.leaf_brake_trim = 0.
+    # Last friction pressure commanded, so entering the standstill build does not drop it.
+    self.leaf_last_pressure = 0.
+    # Time spent at the pressure ceiling before declaring a standstill.
+    self.leaf_stop_dwell = 0.
 
     # When the ADAS takeover (silencing) was started; None until the first onroad cycle.
     self.leaf_takeover_start: float | None = None
@@ -48,6 +61,10 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     emulating = leaf_long.adas_disabled is True
     takeover = leaf_long.adas_disabled is None
+
+    # Work out this frame's long request up front: the standstill/resume state on CRUISE_STATE
+    # below and the chassis request later both have to reflect the same decision.
+    plan = self._leaf_long_plan(CC, CS)
 
     # The car latches an ACC-inhibit flag on its V-CAN if the ADAS' messages go quiet
     # for ~0.25 s, and only then stops acting on 0x2B0/0x1C3. Emulate the ADAS' own
@@ -72,7 +89,22 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       # The panda enters and exits longitudinal controls on the CRUISE_ENABLED bit of the
       # CRUISE_STATE we send (nissan_tx_hook), so this is what it currently believes.
       self.leaf_cruise_enabled_sent = enabled
-      can_sends.append(leaf_long.create_cruise_state(self.packer, enabled, emulating and self.leaf_hold_latched, counters))
+      standstill = False
+      resume = False
+      if enabled:
+        if self.leaf_hold_latched:
+          standstill = True
+        elif self.leaf_resuming:
+          # Stock hands the standstill hold back with 0x1c (standstill + resume) and then
+          # 0x0c (resume) before returning to 0x08; the CCM faults on a direct 0x18 -> 0x08.
+          resume = True
+          if self.leaf_resume_ticks == 0:
+            standstill = True
+            self.leaf_resume_announced = True
+          self.leaf_resume_ticks += 1
+          if self.leaf_resume_ticks >= leaf_long.CRUISE_RESUME_FRAMES:
+            self.leaf_resuming = False
+      can_sends.append(leaf_long.create_cruise_state(self.packer, enabled, standstill, resume, counters))
 
     if self.frame % leaf_long.HUD_DIV == 0:
       available = CS.out.cruiseState.available
@@ -94,7 +126,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # overlap with the shutting-down ADAS is tolerated by the panda's 2 s relay window
     # and the frames carry the same idle request.
     if emulating or (takeover and warmed):
-      can_sends.extend(self._leaf_long_chassis(CC, CS))
+      can_sends.extend(self._leaf_long_chassis(plan, CS))
 
     if takeover and warmed:
       # Only silence the ADAS once the harness relay has switched to car safety mode,
@@ -109,15 +141,17 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     return can_sends
 
-  def _leaf_long_chassis(self, CC, CS) -> list:
-    """Chassis-side long control + forwards, only once the ADAS is silenced."""
+  def _leaf_long_plan(self, CC, CS) -> tuple[int, int, bool, bool]:
+    """Decide this frame's 0x2B0/0x1C3 request and advance the standstill state.
+
+    Returns (t, pressure, brake_mode, active)."""
+    actuators = CC.actuators
+    acc_engaged = CS.out.cruiseState.enabled
     # Mirror the panda's longitudinal gate (controls_allowed && !gas_pressed_prev) so we never
     # emit a request it rejects. controls_allowed follows the CRUISE_STATE we send ourselves, so
     # it is only granted once that frame has gone out (up to one 10 Hz period late); the driver's
     # gas clears it too, but that must only neutralise the request - the ACC engaged bit itself
     # stays set through an override, exactly as the stock ADAS does.
-    actuators = CC.actuators
-    acc_engaged = CS.out.cruiseState.enabled
     engage_cond = CC.longActive and acc_engaged and self.leaf_cruise_enabled_sent
     long_allowed = engage_cond and not (CS.out.gasPressed or self.leaf_gas_prev)
     self.leaf_gas_prev = CS.out.gasPressed
@@ -130,52 +164,114 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     drive_pressure = leaf_long.accel_to_brake_pressure(accel, v_ego) if accel < regen_limit else 0
     in_stop_phase = long_allowed and stopping and not self.leaf_hold_latched and v_ego < leaf_long.STOP_V_EGO
 
-    if not long_allowed:
+    if self.leaf_hold_latched and not stopping:
+      # Time to leave the standstill hold. Stock only starts driving again from here after
+      # the CRUISE_STATE resume handshake, so keep the request neutral until it has gone out.
       self.leaf_hold_latched = False
       self.leaf_stopping = False
       self.leaf_stop_pressure = 0.
-      t = leaf_long.PROPILOT_INACTIVE_T
-      pressure = 0
-      brake_mode = False
+      self.leaf_hold_pressure = 0.
+      self.leaf_stop_dwell = 0.
+      self.leaf_resuming = True
+      self.leaf_resume_ticks = 0
+      self.leaf_resume_announced = False
+
+    t = leaf_long.PROPILOT_INACTIVE_T
+    pressure = 0
+    brake_mode = False
+    if not long_allowed:
+      self.leaf_hold_latched = False
+      self.leaf_resuming = False
+      self.leaf_stopping = False
+      self.leaf_stop_pressure = 0.
+      self.leaf_hold_pressure = 0.
+      self.leaf_stop_dwell = 0.
+      self.leaf_brake_trim = 0.
       # ACC is still engaged through a gas override: only the request goes neutral, the engaged
       # bit stays set (stock keeps 0x2B0 engaged and 0x28F ACC_ENGAGED = 1 through one).
       active = acc_engaged
     elif self.leaf_hold_latched:
-      if not stopping:
-        self.leaf_hold_latched = False
-        self.leaf_stopping = False
-        self.leaf_stop_pressure = 0.
-      # while holding, the ADAS fully hands control to the car's own brake hold
-      t = leaf_long.PROPILOT_INACTIVE_T
-      pressure = 0
+      # Hold the car with the friction brake for the whole standstill. The car's own hold is
+      # not something we can confirm (the wheel speeds read 0 while creeping below ~1 kph), so
+      # keep a pressure floor applied instead of releasing to 0 like stock.
+      self.leaf_hold_pressure = max(leaf_long.HOLD_PRESSURE_FLOOR,
+                                    self.leaf_hold_pressure - leaf_long.HOLD_RELEASE_RAMP * DT_CTRL)
+      pressure = int(self.leaf_hold_pressure)
       brake_mode = True
       active = False
     elif in_stop_phase:
       # build the friction request up to the ceiling so the car latches its own
       # standstill hold, starting from whatever we were already asking for
+      self.leaf_resuming = False
+      self.leaf_brake_trim = 0.
       if not self.leaf_stopping:
         self.leaf_stopping = True
-        self.leaf_stop_pressure = float(drive_pressure)
+        self.leaf_stop_dwell = 0.
+        # continue from the pressure we were already asking for (including the low-speed
+        # trim) instead of dropping to the open-loop base and ramping back up
+        self.leaf_stop_pressure = float(max(drive_pressure, self.leaf_last_pressure))
       self.leaf_stop_pressure = min(self.leaf_stop_pressure + leaf_long.STOP_PRESSURE_RAMP * DT_CTRL,
                                     float(leaf_long.BRAKE_PRESSURE_MAX))
       t = leaf_long.PROPILOT_BRAKE_T
       pressure = int(self.leaf_stop_pressure)
       brake_mode = True
       active = True
-      if pressure >= leaf_long.BRAKE_PRESSURE_MAX and abs(v_ego) < 0.1:
-        self.leaf_hold_latched = True
+      # Dwell at full pressure before handing over: vEgo is 0 for anything below ~1 kph, so
+      # "v_ego < 0.1" does not prove the car has actually stopped.
+      if pressure >= leaf_long.BRAKE_PRESSURE_MAX:
+        self.leaf_stop_dwell += DT_CTRL
+        if self.leaf_stop_dwell >= leaf_long.HOLD_DWELL_S:
+          self.leaf_hold_latched = True
+          self.leaf_hold_pressure = float(leaf_long.BRAKE_PRESSURE_MAX)
+          self.leaf_stop_dwell = 0.
+      else:
+        self.leaf_stop_dwell = 0.
     else:
       self.leaf_stopping = False
       self.leaf_stop_pressure = 0.
+      self.leaf_stop_dwell = 0.
       if accel < regen_limit:
         t = leaf_long.PROPILOT_BRAKE_T
-        pressure = drive_pressure
+        pressure = self._leaf_long_apply_trim(drive_pressure, accel, v_ego, CS.out.aEgo)
         brake_mode = True
       else:
+        self.leaf_brake_trim *= 0.9
         t = leaf_long.accel_to_t(accel)
-        pressure = 0
-        brake_mode = False
       active = True
+
+    self.leaf_last_pressure = pressure
+    return t, pressure, brake_mode, active
+
+  def _leaf_long_apply_trim(self, base_pressure: float, accel: float, v_ego: float, a_ego: float) -> int:
+    """Close the loop on the measured acceleration for the friction brake at walking pace.
+
+    The open-loop pressure model under-delivers at low speed (the car coasts at ~4 kph) and
+    over-delivers when the regen/regen-cutoff hands over at ~1 kph (a lurch into the stop).
+    A bounded PI trim on (a_ego - accel) tracks the requested decel through both.
+    """
+    if v_ego < leaf_long.TRIM_V_MAX and a_ego > leaf_long.TRIM_A_EGO_MIN:
+      error = float(np.clip(a_ego - accel, -2.0, 2.0))  # > 0: decelerating less than requested
+      kp_term = float(np.clip(leaf_long.TRIM_KP * error, -leaf_long.TRIM_KP_MAX, leaf_long.TRIM_KP_MAX))
+      if abs(error) < leaf_long.TRIM_I_BAND:  # do not wind up while the car is still responding
+        self.leaf_brake_trim = float(np.clip(self.leaf_brake_trim + error * leaf_long.TRIM_KI * DT_CTRL,
+                                             leaf_long.TRIM_MIN, leaf_long.TRIM_MAX))
+      base_pressure += kp_term + self.leaf_brake_trim
+    else:
+      self.leaf_brake_trim *= 0.9
+    return int(round(np.clip(base_pressure, 0, leaf_long.BRAKE_PRESSURE_MAX)))
+
+  def _leaf_long_chassis(self, plan: tuple[int, int, bool, bool], CS) -> list:
+    """Chassis-side long control + forwards, only once the ADAS is silenced."""
+    t, pressure, brake_mode, active = plan
+
+    # The resume frame goes out earlier this cycle, so until it has been announced the
+    # request stays neutral: the car must never see motion commanded while it still
+    # believes it is in standstill (that latches its fault).
+    if self.leaf_resuming and not self.leaf_resume_announced:
+      t = leaf_long.PROPILOT_INACTIVE_T
+      pressure = 0
+      brake_mode = True
+      active = False
 
     state = leaf_long.adas_state_byte(CS.cruise_throttle_msg)
     self.leaf_long_aux = (self.leaf_long_aux + 1) & 0x3
@@ -187,7 +283,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       aux = self.leaf_long_aux
     can_sends = [
       leaf_long.create_accel_command(t, self.frame, active, state, aux),
-      leaf_long.create_brake_command(pressure, self.frame, active and pressure > 0, brake_mode),
+      # The friction brake has its own active bit: stock keeps it asserted while releasing
+      # the standstill hold even though the propulsion request has already gone idle.
+      leaf_long.create_brake_command(pressure, self.frame, pressure > 0, brake_mode),
     ]
 
     if self.frame % leaf_long.ADAS_STATUS_DIV == 0:
