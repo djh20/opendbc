@@ -36,11 +36,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_gas_prev = False
     self.leaf_cruise_enabled_sent = False
     self.leaf_long_aux = 0
-    # Leaving a standstill runs a short resume handshake on CRUISE_STATE before the car
-    # is allowed to act on a propulsion/brake request again (see leaf_long.CRUISE_RESUME).
-    self.leaf_resuming = False
-    self.leaf_resume_ticks = 0
-    self.leaf_resume_announced = False
     # Friction-brake pressure handed to the car's own hold after latching, released gradually.
     self.leaf_hold_pressure = 0.
     # Low-speed closed-loop trim added to the open-loop friction pressure model.
@@ -62,8 +57,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     emulating = leaf_long.adas_disabled is True
     takeover = leaf_long.adas_disabled is None
 
-    # Work out this frame's long request up front: the standstill/resume state on CRUISE_STATE
-    # below and the chassis request later both have to reflect the same decision.
+    # Work out this frame's long request up front so the chassis frames below all reflect the
+    # same decision.
     plan = self._leaf_long_plan(CC, CS)
 
     # The car latches an ACC-inhibit flag on its V-CAN if the ADAS' messages go quiet
@@ -89,22 +84,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       # The panda enters and exits longitudinal controls on the CRUISE_ENABLED bit of the
       # CRUISE_STATE we send (nissan_tx_hook), so this is what it currently believes.
       self.leaf_cruise_enabled_sent = enabled
-      standstill = False
-      resume = False
-      if enabled:
-        if self.leaf_hold_latched:
-          standstill = True
-        elif self.leaf_resuming:
-          # Stock hands the standstill hold back with 0x1c (standstill + resume) and then
-          # 0x0c (resume) before returning to 0x08; the CCM faults on a direct 0x18 -> 0x08.
-          resume = True
-          if self.leaf_resume_ticks == 0:
-            standstill = True
-            self.leaf_resume_announced = True
-          self.leaf_resume_ticks += 1
-          if self.leaf_resume_ticks >= leaf_long.CRUISE_RESUME_FRAMES:
-            self.leaf_resuming = False
-      can_sends.append(leaf_long.create_cruise_state(self.packer, enabled, standstill, resume, counters))
+      can_sends.append(leaf_long.create_cruise_state(self.packer, enabled, counters))
 
     if self.frame % leaf_long.HUD_DIV == 0:
       available = CS.out.cruiseState.available
@@ -165,23 +145,18 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     in_stop_phase = long_allowed and stopping and not self.leaf_hold_latched and v_ego < leaf_long.STOP_V_EGO
 
     if self.leaf_hold_latched and not stopping:
-      # Time to leave the standstill hold. Stock only starts driving again from here after
-      # the CRUISE_STATE resume handshake, so keep the request neutral until it has gone out.
+      # Time to leave the standstill hold and act on the request again.
       self.leaf_hold_latched = False
       self.leaf_stopping = False
       self.leaf_stop_pressure = 0.
       self.leaf_hold_pressure = 0.
       self.leaf_stop_dwell = 0.
-      self.leaf_resuming = True
-      self.leaf_resume_ticks = 0
-      self.leaf_resume_announced = False
 
     t = leaf_long.PROPILOT_INACTIVE_T
     pressure = 0
     brake_mode = False
     if not long_allowed:
       self.leaf_hold_latched = False
-      self.leaf_resuming = False
       self.leaf_stopping = False
       self.leaf_stop_pressure = 0.
       self.leaf_hold_pressure = 0.
@@ -202,7 +177,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     elif in_stop_phase:
       # build the friction request up to the ceiling so the car latches its own
       # standstill hold, starting from whatever we were already asking for
-      self.leaf_resuming = False
       self.leaf_brake_trim = 0.
       if not self.leaf_stopping:
         self.leaf_stopping = True
@@ -263,15 +237,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
   def _leaf_long_chassis(self, plan: tuple[int, int, bool, bool], CS) -> list:
     """Chassis-side long control + forwards, only once the ADAS is silenced."""
     t, pressure, brake_mode, active = plan
-
-    # The resume frame goes out earlier this cycle, so until it has been announced the
-    # request stays neutral: the car must never see motion commanded while it still
-    # believes it is in standstill (that latches its fault).
-    if self.leaf_resuming and not self.leaf_resume_announced:
-      t = leaf_long.PROPILOT_INACTIVE_T
-      pressure = 0
-      brake_mode = True
-      active = False
 
     state = leaf_long.adas_state_byte(CS.cruise_throttle_msg)
     self.leaf_long_aux = (self.leaf_long_aux + 1) & 0x3

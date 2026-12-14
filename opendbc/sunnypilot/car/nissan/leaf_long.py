@@ -123,12 +123,9 @@ TRIM_KP_MAX = 250.0                # counts, cap on the proportional correction
 TRIM_MIN = -120.0                  # counts, how far the trim may cut the model pressure
 TRIM_MAX = 150.0                   # counts, how far the trim may add
 TRIM_A_EGO_MIN = -6.0              # m/s^2, ignore implausible speed-filter spikes
-# Leaving a standstill is a handshake, not just dropping CRUISE_STANDSTILL. Stock goes
-# 0x18 (standstill) -> 0x1c (standstill + resume) -> 0x0c (resume) -> 0x08. The CCM latches
-# its fault state (0x239 unsure1 = 46) if a propulsion request arrives while it still
-# believes it is in standstill, so CRUISE_RESUME has to be sent before the first 0x2B0/0x1C3
-# command. The resume bit is held for this many 10 Hz CRUISE_STATE frames.
-CRUISE_RESUME_FRAMES = 3
+# Stock announces a standstill on CRUISE_STATE and hands it back with a resume handshake
+# (0x18 -> 0x1c -> 0x0c -> 0x08). Both bits are left at zero here: they are what the cars
+# that faulted had in common, and the friction brake holds the car at a stop on its own.
 # 0x239 CRUISE_THROTTLE.unsure1 is the VCM's ACC state: 24 idle, 25/40 transitional, and 46
 # once it has latched its fault. The fault does not clear until the car is restarted, and from
 # then on the car ignores every longitudinal request, so openpilot must stop asking for one.
@@ -341,11 +338,11 @@ def create_adas_status(packer, engaged: bool, available: bool, counter: int):
   return packer.make_can_msg("ADAS_STATUS", CHASSIS_BUS, values)
 
 
-def create_cruise_state(packer, enabled: bool, standstill: bool, resume: bool, counter: int):
+def create_cruise_state(packer, enabled: bool, counter: int):
   values = {
     "CRUISE_ENABLED": int(enabled),
-    "CRUISE_STANDSTILL": int(standstill),
-    "CRUISE_RESUME": int(resume),
+    "CRUISE_STANDSTILL": 0,
+    "CRUISE_RESUME": 0,
     "COUNTER": counter % 16,
   }
   dat = packer.make_can_msg("CRUISE_STATE", V_CAN_BUS, values)[1]

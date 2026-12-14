@@ -526,18 +526,15 @@ class TestNissanLeafLong(unittest.TestCase):
       self._step(cc)
     return cc
 
-  def test_standstill_release_runs_stock_resume_handshake(self):
-    # Leaving a standstill is a handshake (0x18 -> 0x1c -> 0x0c -> 0x08), not just dropping
-    # CRUISE_STANDSTILL. Drive 11 commanded propulsion while the CCM still believed it was in
-    # standstill and the car latched its fault (0x239 unsure1 46) for the rest of the drive.
+  def test_cruise_state_never_announces_standstill_or_resume(self):
+    # The standstill/resume handshake bits are what the faulting drives had in common, so they
+    # are left at zero and the friction brake holds the car at the stop instead.
     hold_cc = self._hold_at_standstill()
 
-    held = None
     for _ in range(leaf_long.CRUISE_STATE_DIV):
       cruise_state = {(m[0], m[2]): m[1] for m in self._step(hold_cc)}.get((0x30f, leaf_long.V_CAN_BUS))
       if cruise_state is not None:
-        held = cruise_state[0]
-    self.assertEqual(held, 0x18)  # enabled + standstill, no resume
+        self.assertEqual(cruise_state[0], 0x08)  # enabled only
 
     cc = structs.CarControl()
     cc.enabled = True
@@ -546,27 +543,15 @@ class TestNissanLeafLong(unittest.TestCase):
     cc.actuators.accel = 0.5
     cc.actuators.longControlState = LongCtrlState.pid
 
-    states = []
-    for _ in range(60):
+    for _ in range(leaf_long.CRUISE_STATE_DIV):
       sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
       cruise_state = sent.get((0x30f, leaf_long.V_CAN_BUS))
-      accel = sent.get((0x2b0, leaf_long.CHASSIS_BUS))
-      states.append((cruise_state[0] if cruise_state is not None else None,
-                     None if accel is None else bool(accel[4] & 0x40),
-                     None if accel is None else ((accel[2] << 4) | (accel[1] & 0xF))))
-
-    b0s = [s[0] for s in states if s[0] is not None]
-    self.assertEqual(b0s[0], 0x1c)                   # standstill + resume
-    self.assertEqual(b0s[1], 0x0c)                   # resume only
-    self.assertEqual(b0s[-1], 0x08)                  # back to moving, resume bit cleared
-    for prev, cur in zip(b0s, b0s[1:], strict=False):
-      self.assertFalse(prev == 0x18 and cur == 0x08, "released standstill without a resume phase")
-
-    # no propulsion before the first resume frame has gone out
-    first_motion = next(i for i, s in enumerate(states)
-                        if s[1] is not None and s[2] != leaf_long.PROPILOT_INACTIVE_T)
-    self.assertGreaterEqual(first_motion, next(i for i, s in enumerate(states) if s[0] == 0x1c))
-    self.assertTrue(states[first_motion][1])         # and it is an engaged request
+      if cruise_state is not None:
+        self.assertEqual(cruise_state[0], 0x08)
+      # and the request acts again straight away, with no handshake in between
+      accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
+      self.assertNotEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
+      self.assertTrue(accel[4] & 0x40)
 
   def test_standstill_hold_does_not_build_while_still_rolling(self):
     # Above STOP_V_EGO the stop phase must track the requested deceleration rather than
