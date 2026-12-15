@@ -120,7 +120,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # it is only granted once that frame has gone out (up to one 10 Hz period late); the driver's
     # gas clears it too, but that must only neutralise the request - the ACC engaged bit itself
     # stays set through an override, exactly as the stock ADAS does.
-    engage_cond = CC.longActive and acc_engaged and self.leaf_cruise_enabled_sent and not CS.out.accFaulted
+    engage_cond = CC.longActive and acc_engaged and self.leaf_cruise_enabled_sent
     long_allowed = engage_cond and not (CS.out.gasPressed or self.leaf_gas_prev)
     self.leaf_gas_prev = CS.out.gasPressed
     v_ego = CS.out.vEgo

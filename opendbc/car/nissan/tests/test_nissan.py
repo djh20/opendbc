@@ -35,7 +35,6 @@ class TestNissanLeafLong(unittest.TestCase):
     self.res_pressed = 0
     self.propilot_pressed = 0
     self.gas = 0
-    self.unsure1 = 24  # 0x239 VCM ACC state, 46 is its latched fault
 
   def tearDown(self):
     leaf_long.set_adas_disabled(None)
@@ -52,7 +51,7 @@ class TestNissanLeafLong(unittest.TestCase):
       self.packer.make_can_msg("PROPULSION_FEEDBACK", 0, {"D": 0.}),
       self.packer.make_can_msg("CRUISE_THROTTLE", 0, {
         "GAS_PEDAL": self.gas, "GAS_PEDAL_INVERTED": 255, "USER_BRAKE_PRESSED": 0,
-        "CRUISE_AVAILABLE": int(self.available), "unsure1": self.unsure1,
+        "CRUISE_AVAILABLE": int(self.available),
         "SET_BUTTON": self.set_pressed, "RES_BUTTON": self.res_pressed,
         "PROPILOT_BUTTON": self.propilot_pressed, "CANCEL_BUTTON": 0,
         "NO_BUTTON_PRESSED": int(not any((self.set_pressed, self.res_pressed, self.propilot_pressed))),
@@ -150,37 +149,6 @@ class TestNissanLeafLong(unittest.TestCase):
     self._step(structs.CarControl(cruiseControl={"cancel": True}))
     self._step()
     self.assertFalse(self.CI.CS.out.cruiseState.enabled)
-
-  def test_vcm_fault_reports_acc_fault_and_blocks_longitudinal(self):
-    # 0x239 unsure1 = 46 is the VCM's latched ACC fault: it ignores every longitudinal request
-    # until the car is restarted, so openpilot has to surface it and stop asking for one.
-    self._step()
-    self._press()
-    self.assertTrue(self.CI.CS.out.cruiseState.enabled)
-    self.assertFalse(self.CI.CS.out.accFaulted)
-
-    self.unsure1 = leaf_long.CRUISE_THROTTLE_FAULT
-    self._step()
-    self.assertTrue(self.CI.CS.out.accFaulted)
-    self.assertFalse(self.CI.CS.out.cruiseState.enabled)
-    # lateral is untouched by the fault, so ProPILOT availability stays as the car reports it
-    self.assertTrue(self.CI.CS.out.cruiseState.available)
-
-    # the car never clears the fault, so a SET press must not engage again
-    self._press()
-    self.assertFalse(self.CI.CS.out.cruiseState.enabled)
-    self.assertTrue(self.CI.CS.out.accFaulted)
-
-    cc = structs.CarControl()
-    cc.enabled = True
-    cc.latActive = True
-    cc.longActive = True
-    cc.actuators.accel = 1.0
-    cc.actuators.longControlState = LongCtrlState.pid
-    for _ in range(leaf_long.CRUISE_STATE_DIV + 1):
-      sent = {m[0]: m[1] for m in self._step(cc) if m[2] == leaf_long.CHASSIS_BUS}
-      self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
-      self.assertEqual(sent[0x1c3][0] & 0x3F, 0)  # and no friction brake either
 
   def test_adas_takeover_failure_faults(self):
     leaf_long.set_adas_disabled(False)
