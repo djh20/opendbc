@@ -497,9 +497,8 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
     self.assertGreater(((sent[0x1c3][0] & 0x3F) << 4) | (sent[0x1c3][1] >> 4), 0)
 
-    # stopped and holding: ramp the pressure to the ceiling, then keep a friction hold
-    # (the wheel speeds read 0 while creeping below ~1 kph, so we cannot rely on the car's
-    # own hold and releasing to 0 is what let the car creep in drive 12)
+    # stopped and holding: stay in the normal driving request, with the friction pressure
+    # tracking the stopping decel and the request still engaged
     self.v_ego = 0.0
     cc.actuators.accel = -2.0
     cc.actuators.longControlState = LongCtrlState.stopping
@@ -507,9 +506,10 @@ class TestNissanLeafLong(unittest.TestCase):
       can_sends = self._step(cc)
     sent = {m[0]: m[1] for m in can_sends if m[2] == leaf_long.CHASSIS_BUS}
     held_pressure = ((sent[0x1c3][0] & 0x3F) << 4) | (sent[0x1c3][1] >> 4)
-    self.assertEqual(held_pressure, int(leaf_long.HOLD_PRESSURE_FLOOR))
+    self.assertGreater(held_pressure, 0)
     self.assertTrue(sent[0x1c3][5] & 0x80)  # friction brake still asserted while holding
-    self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
+    self.assertEqual((sent[0x2b0][2] << 4) | (sent[0x2b0][1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
+    self.assertTrue(sent[0x2b0][4] & 0x40)  # still engaged, same as when driving
 
   def _hold_at_standstill(self):
     self._step()
@@ -553,9 +553,9 @@ class TestNissanLeafLong(unittest.TestCase):
       self.assertNotEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
       self.assertTrue(accel[4] & 0x40)
 
-  def test_standstill_hold_does_not_build_while_still_rolling(self):
-    # Above STOP_V_EGO the stop phase must track the requested deceleration rather than
-    # ramping to the pressure ceiling, which made the last metres of a stop abrupt.
+  def test_friction_brake_tracks_request_while_stopping(self):
+    # The stop must track the requested deceleration rather than ramping to the pressure
+    # ceiling, which made the last metres of a stop abrupt.
     self._step()
     self._press()
     cc = structs.CarControl()
@@ -570,12 +570,11 @@ class TestNissanLeafLong(unittest.TestCase):
     sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
     pressure = ((sent[(0x1c3, leaf_long.CHASSIS_BUS)][0] & 0x3F) << 4) | (sent[(0x1c3, leaf_long.CHASSIS_BUS)][1] >> 4)
     self.assertLess(pressure, leaf_long.BRAKE_PRESSURE_MAX // 2)
-    self.assertFalse(self.CI.CC.leaf_hold_latched)
+    self.assertTrue(sent[(0x2b0, leaf_long.CHASSIS_BUS)][4] & 0x40)
 
-  def test_standstill_hold_keeps_friction_applied(self):
-    # Wheel speeds read 0 below ~1 kph, so a slow creep is invisible to openpilot and to this
-    # controller. Do not release the friction request to 0 and hope the car's own hold takes
-    # over: ramp down to a hold floor and keep it applied for the whole standstill.
+  def test_standstill_keeps_normal_driving_request(self):
+    # There is no separate standstill state: at a stop the controller keeps sending the same
+    # active driving request, with the friction pressure tracking the stopping decel.
     self._step()
     self._press()
     cc = structs.CarControl()
@@ -586,25 +585,33 @@ class TestNissanLeafLong(unittest.TestCase):
     cc.actuators.longControlState = LongCtrlState.stopping
     self._settle(cc)
     self.v_ego = 0.0
-
-    for _ in range(int(3.0 / DT_CTRL)):
+    for _ in range(int(1.0 / DT_CTRL)):
       self._step(cc)
-      if self.CI.CC.leaf_hold_latched:
-        break
-    self.assertTrue(self.CI.CC.leaf_hold_latched)
 
     pressures = []
     for _ in range(60):
       sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
       accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
       brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
-      self.assertEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_INACTIVE_T)
-      self.assertFalse(accel[4] & 0x40)  # propulsion fully idle while holding
+      self.assertEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
+      self.assertTrue(accel[4] & 0x40)  # propulsion stays engaged while holding
+      if (0x28f, leaf_long.CHASSIS_BUS) in sent:
+        self.assertTrue(sent[(0x28f, leaf_long.CHASSIS_BUS)][2] & 0x40)  # ACC_ENGAGED
       pressures.append(((brake[0] & 0x3F) << 4) | (brake[1] >> 4))
-      self.assertTrue(brake[5] & 0x80)   # friction brake stays asserted for the whole hold
+      self.assertTrue(brake[5] & 0x80)  # friction brake stays asserted for the whole hold
 
-    self.assertGreater(pressures[0], int(leaf_long.HOLD_PRESSURE_FLOOR))  # not cut in one frame
-    self.assertEqual(pressures[-1], int(leaf_long.HOLD_PRESSURE_FLOOR))    # held, not released
+    self.assertGreater(min(pressures), 0)
+    self.assertEqual(len(set(pressures)), 1)  # steady, no standstill ramp/handover
+
+    # resuming acts on the request straight away with no state transition in between
+    cc.actuators.accel = 0.5
+    cc.actuators.longControlState = LongCtrlState.pid
+    sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+    accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
+    self.assertNotEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
+    self.assertTrue(accel[4] & 0x40)
+    brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
+    self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
 
   def test_low_speed_brake_trim_tracks_measured_decel(self):
     ctrl = self.CI.CC

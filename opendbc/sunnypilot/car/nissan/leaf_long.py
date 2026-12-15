@@ -96,20 +96,6 @@ PROPILOT_T_MIN = 2100              # panda NISSAN_LEAF_T_MIN: most acceleration 
 
 BRAKE_PRESSURE_MAX = 659           # stock ceiling, 0.5-count units
 BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below the regen limit
-STOP_PRESSURE_RAMP = 250.0         # counts/s while building the standstill hold
-STOP_V_EGO = 0.2                   # m/s, below which the standstill hold is built
-# Stock hands the standstill hold over by releasing the friction pressure over ~0.25 s
-# (647 -> 0), not by dropping it in one frame. Dropping it leaves the car with neither the
-# ADAS request nor its own hold yet, so it can creep at walking pace.
-HOLD_RELEASE_RAMP = 2500.0         # counts/s while handing the hold to the car
-# The wheel-speed sensors read 0 below ~1 kph, so vEgo (and CarState.standstill) cannot tell
-# a real stop from a slow creep. openpilot therefore stays in the standstill state while the
-# car rolls forward at walking pace, so if we drop the friction request and the car's own
-# hold does not take over, the creep is invisible to the whole stack and repeats as
-# stop -> creep -> stop. Dwell at full pressure first, then keep a friction hold pressure
-# applied for the whole standstill instead of releasing to 0.
-HOLD_DWELL_S = 0.5                 # s at full pressure before declaring standstill
-HOLD_PRESSURE_FLOOR = 300.0        # counts kept applied for the whole standstill
 # Open-loop pressure alone cannot track the request at walking pace: the hydraulic brake is
 # very weak below ~120 counts and the regen/regen-cutoff changes with slope and conditions.
 # Drive 12 requested 0.3-0.6 m/s^2 at ~4 kph and got ~0.1 (the car coasted for a second),
@@ -124,8 +110,8 @@ TRIM_MIN = -120.0                  # counts, how far the trim may cut the model 
 TRIM_MAX = 150.0                   # counts, how far the trim may add
 TRIM_A_EGO_MIN = -6.0              # m/s^2, ignore implausible speed-filter spikes
 # Stock announces a standstill on CRUISE_STATE and hands it back with a resume handshake
-# (0x18 -> 0x1c -> 0x0c -> 0x08). Both bits are left at zero here: they are what the cars
-# that faulted had in common, and the friction brake holds the car at a stop on its own.
+# (0x18 -> 0x1c -> 0x0c -> 0x08). Both bits are left at zero here: the friction brake holds
+# the car at a stop while we keep the normal driving request active.
 # 0x239 CRUISE_THROTTLE.unsure1 is the VCM's ACC state: 24 idle, 25/40 transitional, and 46
 # once it has latched its fault. The fault does not clear until the car is restarted, and from
 # then on the car ignores every longitudinal request, so openpilot must stop asking for one.
