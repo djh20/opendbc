@@ -20,7 +20,7 @@ class CarControllerParams:
   )
 
   LKAS_MIN_TORQUE = 0.2             # Adequate torque when overriding without faulting
-  LKAS_MAX_TORQUE = 1               # A value of 1 is easy to overpower
+  LKAS_MAX_TORQUE = 2.55            # 255 raw = 2.55 Nm, max of the 8-bit CAN field
   STEER_THRESHOLD = 1.0
 
   def __init__(self, CP):
