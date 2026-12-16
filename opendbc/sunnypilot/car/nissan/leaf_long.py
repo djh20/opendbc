@@ -102,6 +102,7 @@ BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below the regen limit
 # then the car stopped with a ~2 m/s^2 lurch at ~1 kph. Trim the friction pressure on the
 # measured acceleration while braking at low speed so the delivered decel follows the request.
 TRIM_V_MAX = 3.0                   # m/s, only trim below this speed
+TRIM_V_MIN = 0.4                   # m/s, below this the wheel-speed cutoff corrupts aEgo
 TRIM_KP = 150.0                    # counts per m/s^2 of decel error
 TRIM_KI = 200.0                    # counts per m/s^2 of decel error per second
 TRIM_I_BAND = 0.6                  # m/s^2, only integrate inside this error band (anti-windup)
@@ -109,6 +110,19 @@ TRIM_KP_MAX = 250.0                # counts, cap on the proportional correction
 TRIM_MIN = -120.0                  # counts, how far the trim may cut the model pressure
 TRIM_MAX = 150.0                   # counts, how far the trim may add
 TRIM_A_EGO_MIN = -6.0              # m/s^2, ignore implausible speed-filter spikes
+# Squeeze and ease: ease the friction deceleration off as the car approaches a stop so the
+# wheels stop gently. Wheel speeds (and therefore vEgo and aEgo) read 0 below ~1 kph, so the
+# ease is driven by speed above that cutoff; once the wheels report standstill a steady hold
+# pressure is ramped in instead of following openpilot's stopping-state hold request.
+EASE_V_HI = 1.5                    # m/s (~5.4 kph): full request above this speed
+EASE_V_LO = 0.4                    # m/s (~1.4 kph): most eased, just above the sensor cutoff
+EASE_MIN_SCALE = 0.5               # fraction of the deceleration requested at the stop
+EASE_HOLD_RAMP = 2.0               # 1/s, rate the ease is restored once holding
+# openpilot's stopping state ramps its decel request to stopAccel (-2 m/s^2) to hold the car,
+# which the pressure model would turn into the 659-count ceiling. Hold with a steady pressure
+# instead, ramped in from whatever was already applied so the stop stays smooth.
+HOLD_PRESSURE = 300.0              # counts, steady friction pressure held at a stop
+HOLD_PRESSURE_RAMP = 250.0         # counts/s, rate the hold pressure is built
 # Stock announces a standstill on CRUISE_STATE and hands it back with a resume handshake
 # (0x18 -> 0x1c -> 0x0c -> 0x08). Both bits are left at zero here: the friction brake holds
 # the car at a stop while we keep the normal driving request active.
@@ -190,6 +204,16 @@ def accel_to_brake_pressure(accel: float, v_ego: float) -> int:
   """Friction-brake request that makes up whatever regen cannot deliver at this speed."""
   pressure = max(0.0, regen_accel_limit(v_ego) - accel) * BRAKE_PRESSURE_GAIN
   return int(round(min(pressure, BRAKE_PRESSURE_MAX)))
+
+
+def stop_ease_scale(v_ego: float) -> float:
+  """Fraction of the friction deceleration to keep while easing into a stop."""
+  if v_ego >= EASE_V_HI:
+    return 1.0
+  if v_ego <= EASE_V_LO:
+    return EASE_MIN_SCALE
+  frac = (v_ego - EASE_V_LO) / (EASE_V_HI - EASE_V_LO)
+  return EASE_MIN_SCALE + (1.0 - EASE_MIN_SCALE) * frac
 
 
 def create_adas_heartbeat(counter: int) -> CanData:

@@ -581,6 +581,63 @@ class TestNissanLeafLong(unittest.TestCase):
     brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
 
+  def test_stop_ease_scale(self):
+    self.assertEqual(leaf_long.stop_ease_scale(leaf_long.EASE_V_HI + 1.0), 1.0)
+    self.assertEqual(leaf_long.stop_ease_scale(leaf_long.EASE_V_HI), 1.0)
+    self.assertEqual(leaf_long.stop_ease_scale(leaf_long.EASE_V_LO), leaf_long.EASE_MIN_SCALE)
+    self.assertEqual(leaf_long.stop_ease_scale(0.0), leaf_long.EASE_MIN_SCALE)
+    mid = leaf_long.stop_ease_scale((leaf_long.EASE_V_HI + leaf_long.EASE_V_LO) / 2)
+    self.assertGreater(mid, leaf_long.EASE_MIN_SCALE)
+    self.assertLess(mid, 1.0)
+
+  def test_stop_ease_tapers_pressure_and_restores_hold(self):
+    self._step()
+    self._press()
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = -1.5
+    cc.actuators.longControlState = LongCtrlState.stopping
+    self._settle(cc)
+
+    # approach the stop at the requested decel with 1 kph wheel-speed quantization like the car
+    v = 4.0
+    eased_min = 1.0
+    min_eased_pressure = None
+    for _ in range(int(5.0 / DT_CTRL)):
+      self.v_ego = int(v * 3.6) / 3.6
+      sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+      accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
+      brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
+      pressure = ((brake[0] & 0x3F) << 4) | (brake[1] >> 4)
+      self.assertEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
+      self.assertTrue(accel[4] & 0x40)
+      self.assertTrue(brake[5] & 0x80)
+      if not self.CI.CC.leaf_holding:
+        eased_min = min(eased_min, self.CI.CC.leaf_ease)
+        if self.CI.CC.leaf_ease < 1.0:
+          min_eased_pressure = pressure if min_eased_pressure is None else min(min_eased_pressure, pressure)
+      v = max(0.0, v - 1.5 * DT_CTRL)
+
+    self.assertLess(eased_min, 1.0)
+    self.assertGreater(min_eased_pressure, 0)
+    self.assertTrue(self.CI.CC.leaf_holding)
+    self.assertEqual(self.CI.CC.leaf_ease, 1.0)
+    self.assertGreater(pressure, min_eased_pressure)  # holding pressure restored after the stop
+
+    # resuming resets the ease and acts on the request straight away
+    cc.actuators.accel = 0.5
+    cc.actuators.longControlState = LongCtrlState.pid
+    sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+    self.assertFalse(self.CI.CC.leaf_holding)
+    self.assertEqual(self.CI.CC.leaf_ease, 1.0)
+    accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
+    self.assertNotEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
+    self.assertTrue(accel[4] & 0x40)
+    brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
+    self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
+
   def test_low_speed_brake_trim_tracks_measured_decel(self):
     ctrl = self.CI.CC
 
@@ -595,6 +652,46 @@ class TestNissanLeafLong(unittest.TestCase):
     ctrl.leaf_brake_trim = 0.
     # above TRIM_V_MAX the open-loop model is used as-is
     self.assertEqual(ctrl._leaf_long_apply_trim(50, -0.4, 5.0, -0.1), 50)
+
+  def test_brake_trim_ignores_wheel_speed_cutoff_spike(self):
+    ctrl = self.CI.CC
+    ctrl.leaf_brake_trim = 0.
+    # below ~1 kph the wheel speeds snap to 0 and the speed filter reports a ~2 m/s^2
+    # spike; the friction request must not collapse in response
+    self.assertEqual(ctrl._leaf_long_apply_trim(70, -0.3, 0.2, -2.2), 70)
+    ctrl.leaf_brake_trim = -30.
+    self.assertEqual(ctrl._leaf_long_apply_trim(70, -0.3, 0.2, -2.2), 40)
+
+  def test_stop_hold_is_smooth_and_bounded(self):
+    self._step()
+    self._press()
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = -0.4
+    cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
+
+    self.v_ego = 0.4
+    for _ in range(20):
+      self._step(cc)
+
+    # wheels drop to 0 and openpilot's stopping state ramps its hold request to -2 m/s^2
+    self.v_ego = 0.0
+    cc.actuators.longControlState = LongCtrlState.stopping
+    cc.actuators.accel = -2.0
+    pressures = []
+    for _ in range(int(3.0 / DT_CTRL)):
+      sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+      brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
+      pressures.append(((brake[0] & 0x3F) << 4) | (brake[1] >> 4))
+
+    self.assertGreater(min(pressures), 0)  # never releases the brake at the stop
+    self.assertLessEqual(max(pressures), int(round(leaf_long.HOLD_PRESSURE)))  # no brake slam
+    self.assertEqual(pressures[-1], int(round(leaf_long.HOLD_PRESSURE)))
+    max_step = max(abs(b - a) for a, b in zip(pressures[:-1], pressures[1:], strict=True))
+    self.assertLessEqual(max_step, leaf_long.HOLD_PRESSURE_RAMP * DT_CTRL + 1)
 
   def test_silent_adas_bus_is_not_a_fault(self):
     # the ADAS unit is the only transmitter on its own V-CAN segment, so once it is

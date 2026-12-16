@@ -13,6 +13,7 @@ from opendbc.sunnypilot.car.nissan import leaf_long
 from opendbc.sunnypilot.car.nissan.icbm import IntelligentCruiseButtonManagementInterface
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
+LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterface):
@@ -32,6 +33,11 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_long_aux = 0
     # Low-speed closed-loop trim added to the open-loop friction pressure model.
     self.leaf_brake_trim = 0.
+    # Squeeze-and-ease factor applied to the friction decel target as the car stops.
+    self.leaf_ease = 1.0
+    self.leaf_holding = False
+    self.leaf_hold_pressure = 0.
+    self.leaf_last_pressure = 0
 
     # When the ADAS takeover (silencing) was started; None until the first onroad cycle.
     self.leaf_takeover_start: float | None = None
@@ -134,21 +140,58 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     brake_mode = False
     if not long_allowed:
       self.leaf_brake_trim = 0.
+      self._leaf_long_reset_ease()
       # ACC is still engaged through a gas override: only the request goes neutral, the engaged
       # bit stays set (stock keeps 0x2B0 engaged and 0x28F ACC_ENGAGED = 1 through one).
       active = acc_engaged
     else:
+      stopping = actuators.longControlState == LongCtrlState.stopping
       if accel < regen_limit:
         t = leaf_long.PROPILOT_BRAKE_T
-        pressure = self._leaf_long_apply_trim(leaf_long.accel_to_brake_pressure(accel, v_ego),
-                                              accel, v_ego, CS.out.aEgo)
+        if self.leaf_holding or (CS.out.standstill and stopping):
+          pressure = self._leaf_long_update_hold()
+        else:
+          ease = self._leaf_long_update_ease(v_ego)
+          eased_accel = accel * ease
+          pressure = self._leaf_long_apply_trim(leaf_long.accel_to_brake_pressure(eased_accel, v_ego),
+                                                eased_accel, v_ego, CS.out.aEgo)
+          if ease < 1.0:
+            # Keep the ease from releasing the brake altogether if the trim overshoots.
+            min_pressure = int(round(leaf_long.accel_to_brake_pressure(accel, v_ego) * leaf_long.EASE_MIN_SCALE))
+            pressure = max(pressure, min_pressure)
         brake_mode = True
       else:
         self.leaf_brake_trim *= 0.9
+        self._leaf_long_reset_ease()
         t = leaf_long.accel_to_t(accel)
       active = True
 
+    self.leaf_last_pressure = pressure
     return t, pressure, brake_mode, active
+
+  def _leaf_long_reset_ease(self) -> None:
+    self.leaf_ease = 1.0
+    self.leaf_holding = False
+    self.leaf_hold_pressure = 0.
+
+  def _leaf_long_update_ease(self, v_ego: float) -> float:
+    self.leaf_ease = leaf_long.stop_ease_scale(v_ego)
+    return self.leaf_ease
+
+  def _leaf_long_update_hold(self) -> int:
+    """Hold the car at a stop with a steady pressure instead of the stopping-state ceiling."""
+    if not self.leaf_holding:
+      self.leaf_holding = True
+      self.leaf_brake_trim = 0.
+      # continue from the pressure already applied instead of dropping and rebuilding it
+      self.leaf_hold_pressure = float(self.leaf_last_pressure)
+    step = leaf_long.HOLD_PRESSURE_RAMP * DT_CTRL
+    if self.leaf_hold_pressure < leaf_long.HOLD_PRESSURE:
+      self.leaf_hold_pressure = min(leaf_long.HOLD_PRESSURE, self.leaf_hold_pressure + step)
+    elif self.leaf_hold_pressure > leaf_long.HOLD_PRESSURE:
+      self.leaf_hold_pressure = max(leaf_long.HOLD_PRESSURE, self.leaf_hold_pressure - step)
+    self.leaf_ease = min(1.0, self.leaf_ease + leaf_long.EASE_HOLD_RAMP * DT_CTRL)
+    return int(round(self.leaf_hold_pressure))
 
   def _leaf_long_apply_trim(self, base_pressure: float, accel: float, v_ego: float, a_ego: float) -> int:
     """Close the loop on the measured acceleration for the friction brake at walking pace.
@@ -157,15 +200,19 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     over-delivers when the regen/regen-cutoff hands over at ~1 kph (a lurch into the stop).
     A bounded PI trim on (a_ego - accel) tracks the requested decel through both.
     """
-    if v_ego < leaf_long.TRIM_V_MAX and a_ego > leaf_long.TRIM_A_EGO_MIN:
+    if v_ego >= leaf_long.TRIM_V_MAX:
+      self.leaf_brake_trim *= 0.9
+    elif v_ego <= leaf_long.TRIM_V_MIN or a_ego <= leaf_long.TRIM_A_EGO_MIN:
+      # Below the wheel-speed cutoff (or on a speed-filter spike) aEgo is bogus; hold the
+      # last trim instead of reacting to it and dropping the friction request.
+      base_pressure += self.leaf_brake_trim
+    else:
       error = float(np.clip(a_ego - accel, -2.0, 2.0))  # > 0: decelerating less than requested
       kp_term = float(np.clip(leaf_long.TRIM_KP * error, -leaf_long.TRIM_KP_MAX, leaf_long.TRIM_KP_MAX))
       if abs(error) < leaf_long.TRIM_I_BAND:  # do not wind up while the car is still responding
         self.leaf_brake_trim = float(np.clip(self.leaf_brake_trim + error * leaf_long.TRIM_KI * DT_CTRL,
                                              leaf_long.TRIM_MIN, leaf_long.TRIM_MAX))
       base_pressure += kp_term + self.leaf_brake_trim
-    else:
-      self.leaf_brake_trim *= 0.9
     return int(round(np.clip(base_pressure, 0, leaf_long.BRAKE_PRESSURE_MAX)))
 
   def _leaf_long_chassis(self, plan: tuple[int, int, bool, bool], CS) -> list:
