@@ -30,6 +30,8 @@ class TestNissanLeafLong(unittest.TestCase):
     self.frame_msgs = []
 
     self.v_ego = 10.0
+    self.car_accel = 0.0
+    self.wheels_zero = False
     self.available = True
     self.set_pressed = 0
     self.res_pressed = 0
@@ -40,7 +42,7 @@ class TestNissanLeafLong(unittest.TestCase):
     leaf_long.set_adas_disabled(None)
 
   def _msgs(self):
-    speed_kph = self.v_ego * 3.6
+    speed_kph = 0.0 if self.wheels_zero else self.v_ego * 3.6
     msgs = [
       self.packer.make_can_msg("WHEEL_SPEEDS_REAR", 0, {"WHEEL_SPEED_RR": speed_kph, "WHEEL_SPEED_RL": speed_kph}),
       self.packer.make_can_msg("WHEEL_SPEEDS_FRONT", 0, {"WHEEL_SPEED_FR": speed_kph, "WHEEL_SPEED_FL": speed_kph}),
@@ -49,6 +51,7 @@ class TestNissanLeafLong(unittest.TestCase):
       self.packer.make_can_msg("HUD_SETTINGS", 0, {"SPEED_MPH": 0}),
       self.packer.make_can_msg("ESP", 0, {"ESP_DISABLED": 0}),
       self.packer.make_can_msg("PROPULSION_FEEDBACK", 0, {"D": 0.}),
+      self.packer.make_can_msg("ACCEL", 0, {"ROUGH_ACCEL": self.car_accel}),
       self.packer.make_can_msg("CRUISE_THROTTLE", 0, {
         "GAS_PEDAL": self.gas, "GAS_PEDAL_INVERTED": 255, "USER_BRAKE_PRESSED": 0,
         "CRUISE_AVAILABLE": int(self.available),
@@ -553,7 +556,7 @@ class TestNissanLeafLong(unittest.TestCase):
     cc.actuators.longControlState = LongCtrlState.stopping
     self._settle(cc)
     self.v_ego = 0.0
-    for _ in range(int(1.0 / DT_CTRL)):
+    for _ in range(int(2.0 / DT_CTRL)):
       self._step(cc)
 
     pressures = []
@@ -581,62 +584,110 @@ class TestNissanLeafLong(unittest.TestCase):
     brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
 
-  def test_stop_ease_scale(self):
-    self.assertEqual(leaf_long.stop_ease_scale(leaf_long.EASE_V_HI + 1.0), 1.0)
-    self.assertEqual(leaf_long.stop_ease_scale(leaf_long.EASE_V_HI), 1.0)
-    self.assertEqual(leaf_long.stop_ease_scale(leaf_long.EASE_V_LO), leaf_long.EASE_MIN_SCALE)
-    self.assertEqual(leaf_long.stop_ease_scale(0.0), leaf_long.EASE_MIN_SCALE)
-    mid = leaf_long.stop_ease_scale((leaf_long.EASE_V_HI + leaf_long.EASE_V_LO) / 2)
-    self.assertGreater(mid, leaf_long.EASE_MIN_SCALE)
-    self.assertLess(mid, 1.0)
+  def test_creep_compensation_adds_pressure_at_walking_pace(self):
+    p_stop = leaf_long.accel_to_brake_pressure(-0.4, 0.0)
+    p_fast = leaf_long.accel_to_brake_pressure(-0.4, leaf_long.CREEP_V_MAX)
+    self.assertAlmostEqual(p_stop, round((0.4 + leaf_long.CREEP_ACCEL) * leaf_long.BRAKE_PRESSURE_GAIN), delta=1)
+    self.assertGreater(p_stop, p_fast)  # creep has to be overcome by the friction brake
+    self.assertEqual(leaf_long.creep_accel(leaf_long.CREEP_V_MAX), 0.0)
+    self.assertGreaterEqual(leaf_long.creep_accel(0.0), leaf_long.CREEP_ACCEL)
 
-  def test_stop_ease_tapers_pressure_and_restores_hold(self):
+  def test_stop_hold_releases_only_on_drive_request(self):
+    # At a stop a zero/negative request must keep the friction brake applied; the Leaf's creep
+    # would roll the car forward again. Only a real positive drive request releases the hold.
     self._step()
     self._press()
     cc = structs.CarControl()
     cc.enabled = True
     cc.latActive = True
     cc.longActive = True
-    cc.actuators.accel = -1.5
-    cc.actuators.longControlState = LongCtrlState.stopping
-    self._settle(cc)
-
-    # approach the stop at the requested decel with 1 kph wheel-speed quantization like the car
-    v = 4.0
-    eased_min = 1.0
-    min_eased_pressure = None
-    for _ in range(int(5.0 / DT_CTRL)):
-      self.v_ego = int(v * 3.6) / 3.6
-      sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
-      accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
-      brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
-      pressure = ((brake[0] & 0x3F) << 4) | (brake[1] >> 4)
-      self.assertEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
-      self.assertTrue(accel[4] & 0x40)
-      self.assertTrue(brake[5] & 0x80)
-      if not self.CI.CC.leaf_holding:
-        eased_min = min(eased_min, self.CI.CC.leaf_ease)
-        if self.CI.CC.leaf_ease < 1.0:
-          min_eased_pressure = pressure if min_eased_pressure is None else min(min_eased_pressure, pressure)
-      v = max(0.0, v - 1.5 * DT_CTRL)
-
-    self.assertLess(eased_min, 1.0)
-    self.assertGreater(min_eased_pressure, 0)
-    self.assertTrue(self.CI.CC.leaf_holding)
-    self.assertEqual(self.CI.CC.leaf_ease, 1.0)
-    self.assertGreater(pressure, min_eased_pressure)  # holding pressure restored after the stop
-
-    # resuming resets the ease and acts on the request straight away
-    cc.actuators.accel = 0.5
+    cc.actuators.accel = 0.0
     cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
+    self.v_ego = 0.0
+    for _ in range(int(2.0 / DT_CTRL)):
+      sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+    brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
+    held_pressure = ((brake[0] & 0x3F) << 4) | (brake[1] >> 4)
+    self.assertTrue(self.CI.CC.leaf_holding)
+    self.assertGreater(held_pressure, 0)
+
+    cc.actuators.accel = 0.3
     sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
     self.assertFalse(self.CI.CC.leaf_holding)
-    self.assertEqual(self.CI.CC.leaf_ease, 1.0)
-    accel = sent[(0x2b0, leaf_long.CHASSIS_BUS)]
-    self.assertNotEqual((accel[2] << 4) | (accel[1] & 0xF), leaf_long.PROPILOT_BRAKE_T)
-    self.assertTrue(accel[4] & 0x40)
     brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
+
+  def test_braking_does_not_taper_off_near_stop(self):
+    # The car used to ease the friction request off near zero speed, letting the creep function
+    # hold it at a walking crawl. Keep the requested decel through the stop instead.
+    self._step()
+    self._press()
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.latActive = True
+    cc.longActive = True
+    cc.actuators.accel = -0.4
+    cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
+
+    pressures = []
+    for v in (1.2, 0.8, 0.4, 0.25):
+      self.v_ego = v
+      # let the speed filter settle so aEgo is not responding to the step change
+      for _ in range(30):
+        sent = {(m[0], m[2]): m[1] for m in self._step(cc)}
+      brake = sent[(0x1c3, leaf_long.CHASSIS_BUS)]
+      pressures.append(((brake[0] & 0x3F) << 4) | (brake[1] >> 4))
+
+    self.assertTrue(all(p > 0 for p in pressures))
+    # No ease-off at low speed; the creep compensation actually raises the request.
+    self.assertGreaterEqual(pressures[-1], pressures[0])
+
+  def _coast_to(self, v_target, decel=0.8):
+    while self.v_ego > v_target:
+      self.v_ego = max(v_target, self.v_ego - decel * DT_CTRL)
+      self.car_accel = -decel
+      self._step()
+
+  def test_low_speed_speed_estimate_rides_through_wheel_cutoff(self):
+    # Learn the accelerometer offset at speed, slow down to the wheel-speed cutoff, then let
+    # the sensors snap to 0 while the car still decelerates at -0.5 m/s^2.
+    self.v_ego = 2.0
+    self.car_accel = 0.0
+    for _ in range(100):
+      self._step()
+    self._coast_to(0.4)
+
+    self.wheels_zero = True
+    self.car_accel = -0.5
+    saw_moving = False
+    for _ in range(150):
+      self.v_ego = max(0.0, self.v_ego - 0.5 * DT_CTRL)
+      self._step()
+      cs = self.CI.CS.out
+      self.assertGreater(cs.vEgo, -0.1)
+      # no wheel-cutoff deceleration spike in the speed filter
+      self.assertGreater(cs.aEgo, -1.5)
+      if cs.vEgo > 0.1:
+        saw_moving = True
+    self.assertTrue(saw_moving)  # the estimate kept rolling instead of snapping to 0
+    self.assertTrue(self.CI.CS.out.standstill)
+    self.assertLess(self.CI.CS.out.vEgo, 0.1)
+
+  def test_wheel_cutoff_does_not_report_standstill_while_decelerating(self):
+    self.v_ego = 2.0
+    self.car_accel = 0.0
+    for _ in range(100):
+      self._step()
+    self._coast_to(0.4)
+
+    self.wheels_zero = True
+    self.car_accel = -0.5
+    self._step()
+    cs = self.CI.CS.out
+    self.assertFalse(cs.standstill)  # still moving ~0.4 m/s even though the wheels read 0
+    self.assertGreater(cs.vEgo, 0.2)
 
   def test_low_speed_brake_trim_tracks_measured_decel(self):
     ctrl = self.CI.CC
@@ -674,11 +725,13 @@ class TestNissanLeafLong(unittest.TestCase):
     self._settle(cc)
 
     self.v_ego = 0.4
+    self.car_accel = -0.5
     for _ in range(20):
       self._step(cc)
 
     # wheels drop to 0 and openpilot's stopping state ramps its hold request to -2 m/s^2
     self.v_ego = 0.0
+    self.car_accel = -0.5
     cc.actuators.longControlState = LongCtrlState.stopping
     cc.actuators.accel = -2.0
     pressures = []

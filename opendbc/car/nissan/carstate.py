@@ -1,8 +1,9 @@
 import copy
+import math
 import time
 from collections import deque
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarStateBase
@@ -39,6 +40,17 @@ class CarState(CarStateBase, CarStateExt):
     self.hud_settings_msg = {}
     self.propulsion_feedback_msg = {}
 
+    # Low-speed speed estimate: the wheel speed sensors drop to 0 below ~1 kph, so the last
+    # ~1 kph of a stop is dead-reckoned from the car's longitudinal accelerometer (0x292).
+    self.leaf_accel_seen = False
+    self.leaf_accel_filtered = 0.0
+    self.leaf_accel_bias: float | None = None
+    self.leaf_low_speed_v: float | None = None
+    self.leaf_last_v_meas = 0.0
+    self.leaf_last_a_ego = 0.0
+    self.leaf_zero_time = 0.0
+    self.leaf_standstill_time = 0.0
+
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -67,9 +79,12 @@ class CarState(CarStateBase, CarStateExt):
     # safety uses the rear wheel speeds for the speed measurement and angle limiting
     ret.vEgoRaw = (rl + rr) / 2.0
 
-    v_ego_raw_full = (fl + fr + rl + rr) / 4.0
-    ret.vEgo, ret.aEgo = self.update_speed_kf(v_ego_raw_full)
-    ret.standstill = cp.vl["WHEEL_SPEEDS_REAR"]["WHEEL_SPEED_RL"] == 0.0 and cp.vl["WHEEL_SPEEDS_REAR"]["WHEEL_SPEED_RR"] == 0.0
+    if self.CP.carFingerprint in (CAR.NISSAN_LEAF, CAR.NISSAN_LEAF_IC) and self.CP.openpilotLongitudinalControl:
+      ret.vEgo, ret.aEgo, ret.standstill = self._update_leaf_speed(cp, fl, fr, rl, rr)
+    else:
+      v_ego_raw_full = (fl + fr + rl + rr) / 4.0
+      ret.vEgo, ret.aEgo = self.update_speed_kf(v_ego_raw_full)
+      ret.standstill = cp.vl["WHEEL_SPEEDS_REAR"]["WHEEL_SPEED_RL"] == 0.0 and cp.vl["WHEEL_SPEEDS_REAR"]["WHEEL_SPEED_RR"] == 0.0
 
     if self.CP.carFingerprint == CAR.NISSAN_ALTIMA:
       ret.cruiseState.enabled = bool(cp.vl["CRUISE_STATE"]["CRUISE_ENABLED"])
@@ -170,6 +185,80 @@ class CarState(CarStateBase, CarStateExt):
 
     return ret, ret_sp
 
+  def _update_leaf_speed(self, cp, fl: float, fr: float, rl: float, rr: float) -> tuple[float, float, bool]:
+    """Speed/acceleration estimate handling the wheel-speed cutoff at ~1 kph.
+
+    All four wheel speeds are trusted only while they are reporting; below the cutoff the
+    sensors snap to 0 while the car is still rolling, and feeding that to the speed filter
+    produces both a false standstill and a large deceleration spike. Dead-reckon the last
+    ~1 kph with the car's longitudinal accelerometer (0x292 ACCEL.ROUGH_ACCEL) instead, and
+    keep the speed filter fed with that estimate so vEgo/aEgo stay continuous through the stop.
+    """
+    wheel_speeds = (fl, fr, rl, rr)
+    wheels_valid = all(v > 0.0 for v in wheel_speeds)
+    wheel_v = sum(wheel_speeds) / 4.0
+
+    accel_msg = cp.vl["ACCEL"]
+    first_accel = not self.leaf_accel_seen
+    if any(len(vals) for vals in cp.vl_all.get("ACCEL", {}).values()):
+      self.leaf_accel_seen = True
+
+    if not self.leaf_accel_seen:
+      # No accelerometer on the bus: fall back to the raw wheel speeds.
+      self.leaf_last_v_meas = wheel_v
+      ret_v, ret_a = self.update_speed_kf(wheel_v)
+      self.leaf_last_a_ego = ret_a
+      return ret_v, ret_a, rl == 0.0 and rr == 0.0
+
+    raw_accel = accel_msg["ROUGH_ACCEL"]
+    if first_accel:
+      self.leaf_accel_filtered = raw_accel
+      self.leaf_accel_bias = raw_accel - self.leaf_last_a_ego / leaf_long.CAR_ACCEL_GAIN
+    else:
+      self.leaf_accel_filtered += (1.0 - math.exp(-DT_CTRL / leaf_long.CAR_ACCEL_TAU)) * (raw_accel - self.leaf_accel_filtered)
+    car_accel = leaf_long.CAR_ACCEL_GAIN * (self.leaf_accel_filtered - self.leaf_accel_bias)
+
+    if wheels_valid or self.leaf_last_v_meas > leaf_long.LOW_SPEED_DEAD_RECKON_MAX_V:
+      # Wheels are trustworthy, or all zero at speed (a fault, not the low-speed cutoff).
+      self.leaf_low_speed_v = None
+      self.leaf_zero_time = 0.0
+      v_meas = wheel_v if wheels_valid else 0.0
+    else:
+      self.leaf_zero_time += DT_CTRL
+      if self.leaf_low_speed_v is None:
+        self.leaf_low_speed_v = self.leaf_last_v_meas
+      v_prev = self.leaf_low_speed_v
+      if v_prev > 0.0 or car_accel > leaf_long.LOW_SPEED_LAUNCH_ACCEL:
+        v_prev = max(0.0, v_prev + car_accel * DT_CTRL)
+      if v_prev <= leaf_long.STANDSTILL_V and car_accel <= leaf_long.LOW_SPEED_LAUNCH_ACCEL:
+        v_prev = 0.0
+      if self.leaf_zero_time >= leaf_long.LOW_SPEED_ZERO_TIMEOUT_S:
+        v_prev = 0.0
+      self.leaf_low_speed_v = v_prev
+      v_meas = v_prev
+
+    ret_v, ret_a = self.update_speed_kf(v_meas)
+    standstill = v_meas <= leaf_long.STANDSTILL_V
+
+    self.leaf_last_v_meas = v_meas
+    self.leaf_last_a_ego = ret_a
+
+    if wheels_valid and v_meas > 0.5 and abs(ret_a) < 4.0:
+      # Wheel-derived acceleration is accurate here: learn the accelerometer's offset/slope.
+      target_bias = self.leaf_accel_filtered - ret_a / leaf_long.CAR_ACCEL_GAIN
+      alpha = 1.0 - math.exp(-DT_CTRL / leaf_long.CAR_ACCEL_BIAS_TAU)
+      self.leaf_accel_bias += alpha * (target_bias - self.leaf_accel_bias)
+      self.leaf_standstill_time = 0.0
+    elif standstill:
+      self.leaf_standstill_time += DT_CTRL
+      if self.leaf_standstill_time > 0.5:
+        alpha = 1.0 - math.exp(-DT_CTRL / leaf_long.CAR_ACCEL_BIAS_TAU)
+        self.leaf_accel_bias += alpha * (self.leaf_accel_filtered - self.leaf_accel_bias)
+    else:
+      self.leaf_standstill_time = 0.0
+
+    return ret_v, ret_a, standstill
+
   def _update_leaf_long(self, ret: structs.CarState, adas_transmitting: bool) -> None:
     now = time.monotonic()
 
@@ -238,8 +327,13 @@ class CarState(CarStateBase, CarStateExt):
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):
+    pt_messages = []
+    if CP.carFingerprint in (CAR.NISSAN_LEAF, CAR.NISSAN_LEAF_IC) and CP.openpilotLongitudinalControl:
+      # 0x292 ACCEL is used for the low-speed speed estimate below the wheel-speed cutoff;
+      # ignore_alive so its absence on another trim does not fault the bus.
+      pt_messages.append(("ACCEL", float("nan")))
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 1 if CP.carFingerprint == CAR.NISSAN_ALTIMA else 0),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 1 if CP.carFingerprint == CAR.NISSAN_ALTIMA else 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 0 if CP.carFingerprint == CAR.NISSAN_ALTIMA else 1),
       Bus.adas: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
     }
