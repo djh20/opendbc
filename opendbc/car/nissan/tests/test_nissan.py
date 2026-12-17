@@ -416,8 +416,8 @@ class TestNissanLeafLong(unittest.TestCase):
     cc.actuators.accel = 0.0
     cc.actuators.longControlState = LongCtrlState.pid
     seen = {0x108: 0, 0x27a: 0, 0x3d0: 0, 0x4cb: 0, 0x4ed: 0, 0x53e: 0,
-            0x21e: 0, 0x2ca: 0, 0x2cb: 0, 0x2cc: 0, 0x2ec: 0, 0x2ee: 0}
-    frames = leaf_long.ADAS_CAMERA_DIV * 10
+            0x21e: 0}
+    frames = leaf_long.ADAS_HEARTBEAT_DIV * 10
     for _ in range(frames):
       for addr, _dat, _bus in self._step(cc):
         if addr in seen:
@@ -427,8 +427,7 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertEqual(seen[0x3d0], frames // 2)
     for addr in (0x4cb, 0x4ed, 0x53e):          # 10 Hz
       self.assertEqual(seen[addr], frames // leaf_long.V_CAN_10HZ_DIV, hex(addr))
-    for addr in (0x21e, 0x2ca, 0x2cb, 0x2cc, 0x2ec, 0x2ee):   # 12.5 Hz
-      self.assertEqual(seen[addr], frames // leaf_long.ADAS_CAMERA_DIV, hex(addr))
+    self.assertEqual(seen[0x21e], frames // leaf_long.ADAS_HEARTBEAT_DIV)  # 12.5 Hz
 
   def test_low_speed_braking_uses_friction(self):
     # Regen fades out at walking pace, so a braking request there has to be answered with

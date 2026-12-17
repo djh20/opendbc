@@ -152,7 +152,6 @@ PROPULSION_FEEDBACK_DIV = 1        # every frame -> 100 Hz
 CRUISE_STATE_DIV = 10              # -> 10 Hz
 ADAS_STATUS_DIV = 2                # -> 50 Hz, ACC status the CCM needs to act
 ADAS_HEARTBEAT_DIV = 8             # -> 12.5 Hz, the rate the ADAS sent it at
-ADAS_CAMERA_DIV = 8                # -> 12.5 Hz, the front-camera status frames
 HUD_DIV = 2                        # -> 50 Hz
 HUD_INFO_DIV = 50                  # -> 2 Hz
 
@@ -165,19 +164,6 @@ V_CAN_10HZ_DIV = 10                # 0x4CB, 0x4ED, 0x53E
 # once it is awake, (0xA2, 0x80) with conventional cruise engaged on a blocked camera.
 # d7 is (sum(d0..d6) + 0x20) & 0xFF. We keep the healthy engaged pattern.
 ADAS_HEARTBEAT_STATUS = (0x00, 0x00)
-
-# The five front-camera status frames on Chassis CAN 2. Their low-nibble checksum is
-# computed over ECU-internal values we cannot reproduce, but with the camera not feeding
-# ACC they stop changing, so the stock payloads are replayed verbatim. Recorded from a
-# ZE1 with ProPILOT engaged (camera healthy, no lead vehicle); the four payloads of each
-# are counter phases 0..3.
-ADAS_CAMERA_FRAMES = (
-  (0x2CA, ("f11014f81afcdd08", "f11014f81afcdd19", "f11014f81afcdd2a", "f11014f81afcdd3b")),
-  (0x2CB, ("0b10000000000006", "0b10000000000017", "0b10000000000028", "0b10000000000039")),
-  (0x2CC, ("000000102806", "000000102817", "000000102828", "000000102839")),
-  (0x2EC, ("c8c800000005", "c8c800000016", "c8c800000027", "c8c800000038")),
-  (0x2EE, ("0002000001001c0f", "0002000001001d10", "0002000001001e11", "0002000001001f12")),
-)
 
 # 0x108: only a 16-step counter and its checksum, the latter from a 16-entry table.
 ADAS_108_CHECKSUMS = (0x00, 0x85, 0x8F, 0x0A, 0x9B, 0x1E, 0x14, 0x91,
@@ -233,11 +219,6 @@ def create_adas_heartbeat(counter: int) -> CanData:
   dat[6] = counter & 0x3
   dat[7] = (sum(dat[:7]) + 0x20) & 0xFF
   return CanData(0x21E, bytes(dat), CHASSIS_BUS)
-
-
-def create_adas_camera_msgs(counter: int) -> list[CanData]:
-  step = counter % 4
-  return [CanData(addr, bytes.fromhex(frames[step]), CHASSIS_BUS) for addr, frames in ADAS_CAMERA_FRAMES]
 
 
 def create_adas_108(counter: int) -> CanData:

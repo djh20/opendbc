@@ -236,9 +236,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.frame % leaf_long.ADAS_HEARTBEAT_DIV == 0:
       can_sends.append(leaf_long.create_adas_heartbeat(self.frame // leaf_long.ADAS_HEARTBEAT_DIV))
 
-    if self.frame % leaf_long.ADAS_CAMERA_DIV == 0:
-      can_sends.extend(leaf_long.create_adas_camera_msgs(self.frame // leaf_long.ADAS_CAMERA_DIV))
-
     # 0x180 and 0x239 are forwarded by the ADAS from V-CAN onto the chassis bus,
     # so keep forwarding them live; freeze them and the chassis control module
     # loses the car state it arbitrates with.
