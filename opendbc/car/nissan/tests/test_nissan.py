@@ -201,6 +201,41 @@ class TestNissanLeafLong(unittest.TestCase):
     self.assertEqual(brake[7], (0x01 + 0xC3 + sum(brake[:7])) & 0xFF)
     self.assertEqual(((brake[0] & 0x3F) << 4) | (brake[1] >> 4), 0)
 
+  def test_max_accel_request_derates_with_speed(self):
+    # Stock's lowest T request rises with speed; pinning T at the T_BP floor (2175) while
+    # driving at speed makes the car drop ACC and latch its fault, so cap with speed.
+    self.assertEqual(leaf_long.clip_accel(leaf_long.ACCEL_MAX, 0.0), leaf_long.ACCEL_MAX)
+    self.assertEqual(leaf_long.clip_accel(-2.0, 10.0), -2.0)
+    self.assertLess(leaf_long.clip_accel(leaf_long.ACCEL_MAX, 10.0), leaf_long.ACCEL_MAX)
+    self.assertGreater(leaf_long.min_t_for_speed(10.0), leaf_long.T_BP[-1])
+
+    self._step()
+    self._press()
+    cc = structs.CarControl()
+    cc.enabled = True
+    cc.longActive = True
+    cc.actuators.accel = leaf_long.ACCEL_MAX
+    cc.actuators.longControlState = LongCtrlState.pid
+    self._settle(cc)
+
+    def t_of(sends):
+      dat = {(m[0], m[2]): m[1] for m in sends}[(0x2b0, leaf_long.CHASSIS_BUS)]
+      return (dat[2] << 4) | (dat[1] & 0xF)
+
+    self.v_ego = 2.0  # full request available below the envelope knee
+    self.assertEqual(t_of(self._step(cc)), leaf_long.accel_to_t(leaf_long.ACCEL_MAX))
+
+    self.v_ego = 10.0
+    t = t_of(self._step(cc))
+    self.assertGreater(t, leaf_long.accel_to_t(leaf_long.ACCEL_MAX))
+    self.assertEqual(t, leaf_long.accel_to_t(leaf_long.clip_accel(leaf_long.ACCEL_MAX, self.v_ego)))
+    self.assertGreaterEqual(t, int(round(leaf_long.min_t_for_speed(self.v_ego))))
+
+    self.CI.update([(self.now, self._msgs())])
+    new_actuators, _ = self.CI.apply(cc.as_reader(), structs.CarControlSP(), self.now)
+    self.now += int(DT_CTRL * 1e9)
+    self.assertAlmostEqual(new_actuators.accel, leaf_long.clip_accel(leaf_long.ACCEL_MAX, self.v_ego))
+
   def test_propulsion_aux_field_matches_stock(self):
     # 0x2B0 d7 is a 2-bit value protected by its complement in the upper two bits. Stock
     # pins it to 0 while the request idles and to 2 while it asks for the friction brake,

@@ -129,7 +129,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.leaf_gas_prev = CS.out.gasPressed
     v_ego = CS.out.vEgo
 
-    accel = float(np.clip(actuators.accel, leaf_long.ACCEL_MIN, leaf_long.ACCEL_MAX))
+    accel = leaf_long.clip_accel(actuators.accel, v_ego)
     # regen cannot deliver much (or anything) at low speed, so the friction brake takes over
     regen_limit = leaf_long.regen_accel_limit(v_ego)
 
@@ -315,7 +315,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last
     if self.CP.openpilotLongitudinalControl:
-      new_actuators.accel = float(np.clip(actuators.accel, leaf_long.ACCEL_MIN, leaf_long.ACCEL_MAX))
+      new_actuators.accel = leaf_long.clip_accel(actuators.accel, CS.out.vEgo)
 
     self.frame += 1
     return new_actuators, can_sends

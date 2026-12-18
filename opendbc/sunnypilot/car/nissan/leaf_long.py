@@ -93,6 +93,12 @@ PROPILOT_BRAKE_T = 3415            # stock "friction brake" marker
 AUX_IDLE = 0
 AUX_BRAKE = 2
 PROPILOT_T_MIN = 2100              # panda NISSAN_LEAF_T_MIN: most acceleration allowed
+# Stock's lowest T (most acceleration) request rises with speed: measured across stock ICC
+# logs it goes from ~2106 at 0 m/s to ~2213 at 9 m/s and ~2252 at 12 m/s. Holding T pinned
+# at the T_BP floor while driving at speed makes the VCM drop ACC active (0x239 unsure1 40)
+# and latch its fault (46), so cap the forward request to that envelope.
+MAX_ACCEL_T_INTERCEPT = 2106.0
+MAX_ACCEL_T_SLOPE = 12.2
 
 BRAKE_PRESSURE_MAX = 659           # stock ceiling, 0.5-count units
 BRAKE_PRESSURE_GAIN = 264.0        # counts per m/s^2 below the regen limit
@@ -191,6 +197,20 @@ def set_takeover_started() -> None:
 
 def accel_to_t(accel: float) -> int:
   return int(round(float(np.interp(accel, ACCEL_BP, T_BP))))
+
+
+def min_t_for_speed(v_ego: float) -> float:
+  """Lowest T (most acceleration) allowed at this speed, from the stock request envelope."""
+  return MAX_ACCEL_T_INTERCEPT + MAX_ACCEL_T_SLOPE * max(0.0, float(v_ego))
+
+
+def max_accel_for_speed(v_ego: float) -> float:
+  """Most forward acceleration allowed at this speed."""
+  return float(np.interp(min_t_for_speed(v_ego), T_BP[::-1], ACCEL_BP[::-1]))
+
+
+def clip_accel(accel: float, v_ego: float) -> float:
+  return float(np.clip(accel, ACCEL_MIN, min(ACCEL_MAX, max_accel_for_speed(v_ego))))
 
 
 def regen_accel_limit(v_ego: float) -> float:
